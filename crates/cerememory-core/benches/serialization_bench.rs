@@ -3,7 +3,7 @@ use std::hint::black_box;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 
 use cerememory_core::types::{
-    ContentBlock, MemoryContent, MemoryRecord, MetaMemory, Modality, StoreType,
+    ContentBlock, MemoryContent, MemoryRecord, MetaMemory, Modality, ReviewState, StoreType,
 };
 
 /// Create a text-only MemoryRecord.
@@ -67,6 +67,7 @@ fn make_multi_block_record() -> MemoryRecord {
         associations: Vec::new(),
         metadata: serde_json::json!({"source": "benchmark"}),
         meta: MetaMemory::unavailable("benchmark"),
+        review: ReviewState::default(),
         version: 1,
     }
 }

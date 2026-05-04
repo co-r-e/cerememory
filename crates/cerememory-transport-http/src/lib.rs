@@ -11,8 +11,11 @@
 //! | POST   | /v1/recall/associate/{id}   | recall.associate        |
 //! | POST   | /v1/lifecycle/consolidate   | lifecycle.consolidate   |
 //! | POST   | /v1/lifecycle/decay-tick    | lifecycle.decay_tick    |
+//! | POST   | /v1/lifecycle/review-tick   | lifecycle.review_tick   |
+//! | POST   | /v1/lifecycle/record-review | lifecycle.record_review |
 //! | PUT    | /v1/lifecycle/mode          | lifecycle.set_mode      |
 //! | DELETE | /v1/lifecycle/forget        | lifecycle.forget        |
+//! | POST   | /v1/introspect/review-queue | introspect.review_queue |
 //! | GET    | /v1/introspect/stats        | introspect.stats        |
 //! | GET    | /v1/introspect/record/{id}  | introspect.record       |
 
@@ -236,6 +239,8 @@ pub fn router_with_config(engine: Arc<CerememoryEngine>, config: HttpMiddlewareC
         .route("/v1/lifecycle/import", post(lifecycle_import))
         .route("/v1/lifecycle/dream-tick", post(lifecycle_dream_tick))
         .route("/v1/lifecycle/decay-tick", post(lifecycle_decay_tick))
+        .route("/v1/lifecycle/review-tick", post(lifecycle_review_tick))
+        .route("/v1/lifecycle/record-review", post(lifecycle_record_review))
         .route("/v1/lifecycle/mode", put(lifecycle_set_mode))
         .route("/v1/lifecycle/forget", delete(lifecycle_forget))
         // Introspect
@@ -246,6 +251,7 @@ pub fn router_with_config(engine: Arc<CerememoryEngine>, config: HttpMiddlewareC
             post(introspect_decay_forecast),
         )
         .route("/v1/introspect/evolution", get(introspect_evolution))
+        .route("/v1/introspect/review-queue", post(introspect_review_queue))
         .with_state(engine)
         .layer(auth_layer)
         .layer(rate_limit)
@@ -602,6 +608,18 @@ define_json_handler!(
     DecayTickResponse,
     lifecycle_decay_tick
 );
+define_json_handler!(
+    lifecycle_review_tick,
+    ReviewTickRequest,
+    ReviewTickResponse,
+    lifecycle_review_tick
+);
+define_json_handler!(
+    lifecycle_record_review,
+    RecordReviewRequest,
+    RecordReviewResponse,
+    lifecycle_record_review
+);
 
 async fn lifecycle_set_mode(
     State(engine): State<AppState>,
@@ -639,6 +657,12 @@ define_json_handler!(
     introspect_decay_forecast
 );
 define_json_handler!(introspect_evolution, EvolutionMetrics, introspect_evolution);
+define_json_handler!(
+    introspect_review_queue,
+    ReviewQueueRequest,
+    ReviewQueueResponse,
+    introspect_review_queue
+);
 
 #[derive(Debug, Deserialize)]
 struct IntrospectRecordParams {

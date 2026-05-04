@@ -191,6 +191,77 @@ enum Commands {
         duration: u32,
     },
 
+    /// Run a freshness review tick
+    ReviewTick {
+        /// Optional comma-separated store filter
+        #[arg(long)]
+        stores: Option<String>,
+
+        /// Maximum due candidates to return
+        #[arg(long, default_value = "10")]
+        limit: u32,
+
+        /// Preview due candidates without marking them due
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Include pinned records
+        #[arg(long)]
+        include_pinned: bool,
+    },
+
+    /// Show the freshness review queue without mutating state
+    ReviewQueue {
+        /// Optional comma-separated store filter
+        #[arg(long)]
+        stores: Option<String>,
+
+        /// Maximum candidates to return
+        #[arg(long, default_value = "10")]
+        limit: u32,
+
+        /// Include pinned records
+        #[arg(long)]
+        include_pinned: bool,
+    },
+
+    /// Record an explicit freshness review outcome for a memory
+    RecordReview {
+        /// Record UUID
+        record_id: Uuid,
+
+        /// Outcome: confirmed, updated, superseded, contradicted, needs_evidence, pinned, unpinned
+        outcome: String,
+
+        /// Optional corrected text content when outcome is updated
+        #[arg(long)]
+        content: Option<String>,
+
+        /// Optional freshness value in [0.0, 1.0]
+        #[arg(long)]
+        freshness: Option<f64>,
+
+        /// Optional importance value in [0.0, 1.0]
+        #[arg(long)]
+        importance: Option<f64>,
+
+        /// Optional volatility value in [0.0, 1.0]
+        #[arg(long)]
+        volatility: Option<f64>,
+
+        /// Optional source confidence value in [0.0, 1.0]
+        #[arg(long)]
+        source_confidence: Option<f64>,
+
+        /// Optional review reason. Do not include secrets.
+        #[arg(long)]
+        review_reason: Option<String>,
+
+        /// Optional UUID of a superseding or contradicting record
+        #[arg(long)]
+        superseded_by: Option<Uuid>,
+    },
+
     /// Run a dream tick
     DreamTick {
         /// Optional session filter
@@ -361,6 +432,22 @@ fn parse_recall_mode(value: &str) -> Result<RecallMode, String> {
         other => Err(format!(
             "Invalid recall mode '{other}'. Valid options: human, perfect"
         )),
+    }
+}
+
+fn parse_review_outcome(value: &str) -> Result<ReviewOutcome> {
+    match value.trim().to_lowercase().as_str() {
+        "confirmed" => Ok(ReviewOutcome::Confirmed),
+        "updated" => Ok(ReviewOutcome::Updated),
+        "superseded" => Ok(ReviewOutcome::Superseded),
+        "contradicted" => Ok(ReviewOutcome::Contradicted),
+        "needs_evidence" | "needs-evidence" => Ok(ReviewOutcome::NeedsEvidence),
+        "pinned" => Ok(ReviewOutcome::Pinned),
+        "unpinned" => Ok(ReviewOutcome::Unpinned),
+        other => anyhow::bail!(
+            "Invalid review outcome '{}'. Valid values: confirmed, updated, superseded, contradicted, needs_evidence, pinned, unpinned",
+            other
+        ),
     }
 }
 
@@ -1046,6 +1133,9 @@ async fn main() -> Result<()> {
             | Commands::SetMode { .. }
             | Commands::Import { .. }
             | Commands::DecayTick { .. }
+            | Commands::ReviewTick { .. }
+            | Commands::ReviewQueue { .. }
+            | Commands::RecordReview { .. }
             | Commands::Forget { .. }
             | Commands::Export { .. }
             | Commands::AuditVerify { .. }
@@ -1277,6 +1367,85 @@ async fn main() -> Result<()> {
             println!("  Records updated: {}", resp.records_updated);
             println!("  Below threshold: {}", resp.records_below_threshold);
             println!("  Pruned: {}", resp.records_pruned);
+        }
+
+        Commands::ReviewTick {
+            stores,
+            limit,
+            dry_run,
+            include_pinned,
+        } => {
+            let stores = stores.as_deref().map(parse_store_list).transpose()?;
+            let resp = engine
+                .lifecycle_review_tick(ReviewTickRequest {
+                    header: None,
+                    stores,
+                    now: None,
+                    limit,
+                    dry_run,
+                    include_pinned,
+                })
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+
+        Commands::ReviewQueue {
+            stores,
+            limit,
+            include_pinned,
+        } => {
+            let stores = stores.as_deref().map(parse_store_list).transpose()?;
+            let resp = engine
+                .introspect_review_queue(ReviewQueueRequest {
+                    header: None,
+                    stores,
+                    now: None,
+                    limit,
+                    include_pinned,
+                    statuses: None,
+                })
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+
+        Commands::RecordReview {
+            record_id,
+            outcome,
+            content,
+            freshness,
+            importance,
+            volatility,
+            source_confidence,
+            review_reason,
+            superseded_by,
+        } => {
+            let updated_content = content.map(|text| MemoryContent {
+                blocks: vec![ContentBlock {
+                    modality: Modality::Text,
+                    format: "text/plain".to_string(),
+                    data: text.into_bytes(),
+                    embedding: None,
+                }],
+                summary: None,
+            });
+            let resp = engine
+                .lifecycle_record_review(RecordReviewRequest {
+                    header: None,
+                    record_id,
+                    outcome: parse_review_outcome(&outcome)?,
+                    reviewed_at: None,
+                    freshness,
+                    importance,
+                    volatility,
+                    source_confidence,
+                    review_reason,
+                    superseded_by,
+                    updated_content,
+                    updated_metadata: None,
+                    updated_meta: None,
+                })
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
         }
 
         Commands::DreamTick {

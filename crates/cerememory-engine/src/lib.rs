@@ -28,6 +28,14 @@ const ALL_STORES: [StoreType; 5] = [
 ];
 const MAX_RECALL_ASSOCIATE_DEPTH: u32 = 8;
 const MAX_RECALL_ASSOCIATE_LIMIT: u32 = 256;
+const REVIEW_MIN_INTERVAL_SECS: i64 = 15 * 60;
+const REVIEW_MAX_INTERVAL_SECS: i64 = 180 * 24 * 60 * 60;
+const REVIEW_FRESHNESS_STALE_THRESHOLD: f64 = 0.35;
+/// Maximum allowed configured review interval.
+///
+/// This is intentionally much larger than the built-in policy, but bounded so
+/// bad configuration cannot overflow scheduled review timestamps.
+pub const REVIEW_MAX_CONFIGURABLE_INTERVAL_SECS: i64 = 100 * 365 * 24 * 60 * 60;
 
 /// Scope guard that records a histogram metric on drop (success or error path).
 struct TimerGuard {
@@ -71,7 +79,7 @@ macro_rules! dispatch_store {
     };
 }
 
-use chrono::Utc;
+use chrono::{Duration as ChronoDuration, Utc};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -95,6 +103,271 @@ use cerememory_store_working::WorkingMemoryStore;
 
 pub use audit::{AuditLog, AuditLogEntry, AuditLogVerification};
 
+/// Store-specific defaults used by adaptive freshness review.
+#[derive(Debug, Clone, Copy)]
+pub struct ReviewStoreProfile {
+    pub source_confidence: f64,
+    pub volatility: f64,
+    pub base_interval_secs: i64,
+}
+
+/// Weights used to convert fidelity/access signals into review strength.
+#[derive(Debug, Clone, Copy)]
+pub struct ReviewStrengthWeights {
+    pub stability: f64,
+    pub fidelity: f64,
+    pub reinforcement: f64,
+    pub access: f64,
+    pub log_normalization_divisor: f64,
+}
+
+/// Weights used to prioritize the review queue.
+#[derive(Debug, Clone, Copy)]
+pub struct ReviewPriorityWeights {
+    pub importance: f64,
+    pub volatility: f64,
+    pub freshness_loss: f64,
+    pub access_recency: f64,
+    pub strength: f64,
+    pub due_status_bonus: f64,
+    pub stale_status_bonus: f64,
+}
+
+/// Recall-time relevance adjustments based on freshness review state.
+#[derive(Debug, Clone, Copy)]
+pub struct ReviewRecallWeights {
+    pub usage_prior: f64,
+    pub freshness_bonus: f64,
+    pub due_penalty: f64,
+    pub stale_penalty: f64,
+    pub superseded_penalty: f64,
+}
+
+/// Tunable policy for adaptive review and freshness scheduling.
+#[derive(Debug, Clone)]
+pub struct ReviewPolicy {
+    pub min_interval_secs: i64,
+    pub max_interval_secs: i64,
+    pub stale_freshness_threshold: f64,
+    pub working: ReviewStoreProfile,
+    pub episodic: ReviewStoreProfile,
+    pub semantic: ReviewStoreProfile,
+    pub procedural: ReviewStoreProfile,
+    pub emotional: ReviewStoreProfile,
+    pub strength: ReviewStrengthWeights,
+    pub priority: ReviewPriorityWeights,
+    pub recall: ReviewRecallWeights,
+}
+
+impl Default for ReviewStoreProfile {
+    fn default() -> Self {
+        Self {
+            source_confidence: 0.70,
+            volatility: 0.50,
+            base_interval_secs: 3 * 24 * 60 * 60,
+        }
+    }
+}
+
+impl Default for ReviewStrengthWeights {
+    fn default() -> Self {
+        Self {
+            stability: 0.50,
+            fidelity: 0.25,
+            reinforcement: 0.15,
+            access: 0.10,
+            log_normalization_divisor: 8.0,
+        }
+    }
+}
+
+impl Default for ReviewPriorityWeights {
+    fn default() -> Self {
+        Self {
+            importance: 0.35,
+            volatility: 0.25,
+            freshness_loss: 0.25,
+            access_recency: 0.10,
+            strength: 0.05,
+            due_status_bonus: 0.08,
+            stale_status_bonus: 0.15,
+        }
+    }
+}
+
+impl Default for ReviewRecallWeights {
+    fn default() -> Self {
+        Self {
+            usage_prior: 0.05,
+            freshness_bonus: 0.03,
+            due_penalty: 0.03,
+            stale_penalty: 0.12,
+            superseded_penalty: 0.25,
+        }
+    }
+}
+
+impl Default for ReviewPolicy {
+    fn default() -> Self {
+        Self {
+            min_interval_secs: REVIEW_MIN_INTERVAL_SECS,
+            max_interval_secs: REVIEW_MAX_INTERVAL_SECS,
+            stale_freshness_threshold: REVIEW_FRESHNESS_STALE_THRESHOLD,
+            working: ReviewStoreProfile {
+                source_confidence: 0.50,
+                volatility: 0.90,
+                base_interval_secs: 60 * 60,
+            },
+            episodic: ReviewStoreProfile {
+                source_confidence: 0.70,
+                volatility: 0.50,
+                base_interval_secs: 3 * 24 * 60 * 60,
+            },
+            semantic: ReviewStoreProfile {
+                source_confidence: 0.75,
+                volatility: 0.35,
+                base_interval_secs: 30 * 24 * 60 * 60,
+            },
+            procedural: ReviewStoreProfile {
+                source_confidence: 0.70,
+                volatility: 0.45,
+                base_interval_secs: 21 * 24 * 60 * 60,
+            },
+            emotional: ReviewStoreProfile {
+                source_confidence: 0.65,
+                volatility: 0.25,
+                base_interval_secs: 60 * 24 * 60 * 60,
+            },
+            strength: ReviewStrengthWeights::default(),
+            priority: ReviewPriorityWeights::default(),
+            recall: ReviewRecallWeights::default(),
+        }
+    }
+}
+
+impl ReviewPolicy {
+    pub fn profile(&self, store: StoreType) -> ReviewStoreProfile {
+        match store {
+            StoreType::Working => self.working,
+            StoreType::Episodic => self.episodic,
+            StoreType::Semantic => self.semantic,
+            StoreType::Procedural => self.procedural,
+            StoreType::Emotional => self.emotional,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), CerememoryError> {
+        validate_policy_interval_secs(self.min_interval_secs, "review min_interval_secs")?;
+        validate_policy_interval_secs(self.max_interval_secs, "review max_interval_secs")?;
+        if self.max_interval_secs < self.min_interval_secs {
+            return Err(CerememoryError::Validation(
+                "review max_interval_secs must be greater than or equal to min_interval_secs"
+                    .to_string(),
+            ));
+        }
+        validate_policy_unit_interval(
+            self.stale_freshness_threshold,
+            "review stale_freshness_threshold",
+        )?;
+        validate_review_profile(self.working, "review working")?;
+        validate_review_profile(self.episodic, "review episodic")?;
+        validate_review_profile(self.semantic, "review semantic")?;
+        validate_review_profile(self.procedural, "review procedural")?;
+        validate_review_profile(self.emotional, "review emotional")?;
+        validate_review_strength(self.strength)?;
+        validate_review_priority(self.priority)?;
+        validate_review_recall(self.recall)?;
+        Ok(())
+    }
+}
+
+fn validate_policy_unit_interval(value: f64, label: &str) -> Result<(), CerememoryError> {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(CerememoryError::Validation(format!(
+            "{label} must be in [0.0, 1.0]"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_policy_nonnegative(value: f64, label: &str) -> Result<(), CerememoryError> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(CerememoryError::Validation(format!(
+            "{label} must be finite and non-negative"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_policy_interval_secs(value: i64, label: &str) -> Result<(), CerememoryError> {
+    if value <= 0 {
+        return Err(CerememoryError::Validation(format!(
+            "{label} must be positive"
+        )));
+    }
+    if value > REVIEW_MAX_CONFIGURABLE_INTERVAL_SECS {
+        return Err(CerememoryError::Validation(format!(
+            "{label} must be less than or equal to {REVIEW_MAX_CONFIGURABLE_INTERVAL_SECS} seconds"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_review_profile(
+    profile: ReviewStoreProfile,
+    label: &str,
+) -> Result<(), CerememoryError> {
+    validate_policy_unit_interval(
+        profile.source_confidence,
+        &format!("{label} source_confidence"),
+    )?;
+    validate_policy_unit_interval(profile.volatility, &format!("{label} volatility"))?;
+    validate_policy_interval_secs(
+        profile.base_interval_secs,
+        &format!("{label} base_interval_secs"),
+    )?;
+    Ok(())
+}
+
+fn validate_review_strength(weights: ReviewStrengthWeights) -> Result<(), CerememoryError> {
+    validate_policy_nonnegative(weights.stability, "review strength stability")?;
+    validate_policy_nonnegative(weights.fidelity, "review strength fidelity")?;
+    validate_policy_nonnegative(weights.reinforcement, "review strength reinforcement")?;
+    validate_policy_nonnegative(weights.access, "review strength access")?;
+    if !weights.log_normalization_divisor.is_finite() || weights.log_normalization_divisor <= 0.0 {
+        return Err(CerememoryError::Validation(
+            "review strength log_normalization_divisor must be finite and positive".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_review_priority(weights: ReviewPriorityWeights) -> Result<(), CerememoryError> {
+    validate_policy_nonnegative(weights.importance, "review priority importance")?;
+    validate_policy_nonnegative(weights.volatility, "review priority volatility")?;
+    validate_policy_nonnegative(weights.freshness_loss, "review priority freshness_loss")?;
+    validate_policy_nonnegative(weights.access_recency, "review priority access_recency")?;
+    validate_policy_nonnegative(weights.strength, "review priority strength")?;
+    validate_policy_nonnegative(weights.due_status_bonus, "review priority due_status_bonus")?;
+    validate_policy_nonnegative(
+        weights.stale_status_bonus,
+        "review priority stale_status_bonus",
+    )?;
+    Ok(())
+}
+
+fn validate_review_recall(weights: ReviewRecallWeights) -> Result<(), CerememoryError> {
+    validate_policy_nonnegative(weights.usage_prior, "review recall usage_prior")?;
+    validate_policy_nonnegative(weights.freshness_bonus, "review recall freshness_bonus")?;
+    validate_policy_nonnegative(weights.due_penalty, "review recall due_penalty")?;
+    validate_policy_nonnegative(weights.stale_penalty, "review recall stale_penalty")?;
+    validate_policy_nonnegative(
+        weights.superseded_penalty,
+        "review recall superseded_penalty",
+    )?;
+    Ok(())
+}
+
 /// Configuration for engine construction.
 pub struct EngineConfig {
     pub raw_journal_path: Option<String>,
@@ -113,6 +386,8 @@ pub struct EngineConfig {
     pub background_decay_interval_secs: Option<u64>,
     /// If set, enables background dream processing at this interval (in seconds). None = disabled.
     pub background_dream_interval_secs: Option<u64>,
+    /// Tunable policy for adaptive review and freshness scheduling.
+    pub review_policy: ReviewPolicy,
     /// Optional LLM provider for auto-embedding, summarization, and relation extraction.
     /// When None, the engine operates without LLM capabilities (manual embeddings only).
     pub llm_provider: Option<Arc<dyn LLMProvider>>,
@@ -141,6 +416,7 @@ impl Default for EngineConfig {
             vector_index_path: None,
             background_decay_interval_secs: None,
             background_dream_interval_secs: None,
+            review_policy: ReviewPolicy::default(),
             llm_provider: None,
             store_encryption_passphrase: None,
             persist_search_indexes: true,
@@ -184,6 +460,7 @@ pub struct CerememoryEngine {
 
     // State
     recall_mode: tokio::sync::RwLock<RecallMode>,
+    review_policy: ReviewPolicy,
 
     // LLM provider (optional)
     llm_provider: Option<Arc<dyn LLMProvider>>,
@@ -213,6 +490,8 @@ struct BackgroundDreamState {
 impl CerememoryEngine {
     /// Create a new engine. Uses in-memory stores when paths are None.
     pub fn new(config: EngineConfig) -> Result<Self, CerememoryError> {
+        config.review_policy.validate()?;
+
         let store_codec = match config.store_encryption_passphrase.as_deref() {
             Some(passphrase) => Some(
                 cerememory_store_common::StoreRecordCodec::encrypted_from_passphrase(passphrase)?,
@@ -315,6 +594,7 @@ impl CerememoryEngine {
             text_index,
             vector_index,
             recall_mode: tokio::sync::RwLock::new(config.recall_mode),
+            review_policy: config.review_policy,
             llm_provider: config.llm_provider,
             audit_log,
             background_decay_interval_secs: config.background_decay_interval_secs,
@@ -1109,6 +1389,396 @@ impl CerememoryEngine {
             }
             None => MetaMemory::unavailable(trigger),
         }
+    }
+
+    fn clamp01(value: f64) -> f64 {
+        if value.is_nan() {
+            0.0
+        } else {
+            value.clamp(0.0, 1.0)
+        }
+    }
+
+    fn validate_optional_unit_interval(
+        value: Option<f64>,
+        label: &str,
+    ) -> Result<(), CerememoryError> {
+        if let Some(value) = value {
+            if value.is_nan() || !(0.0..=1.0).contains(&value) {
+                return Err(CerememoryError::Validation(format!(
+                    "{label} must be in [0.0, 1.0]"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn normalize_log(value: f64, divisor: f64) -> f64 {
+        if value <= 0.0 || value.is_nan() {
+            0.0
+        } else {
+            (value.ln_1p() / divisor).clamp(0.0, 1.0)
+        }
+    }
+
+    fn review_search_text(record: &MemoryRecord) -> String {
+        let mut parts = Vec::new();
+        if let Some(text) = record.text_content() {
+            parts.push(text.to_string());
+        }
+        if let Some(summary) = &record.content.summary {
+            parts.push(summary.clone());
+        }
+        if let Some(intent) = &record.meta.intent {
+            parts.push(intent.clone());
+        }
+        if let Some(rationale) = &record.meta.rationale {
+            parts.push(rationale.clone());
+        }
+        if let Some(decision) = &record.meta.decision {
+            parts.push(decision.clone());
+        }
+        parts.extend(record.meta.goals.iter().cloned());
+        parts.extend(record.meta.assumptions.iter().cloned());
+        parts.extend(record.meta.tags.iter().cloned());
+        parts.push(record.metadata.to_string());
+        parts.join(" ").to_lowercase()
+    }
+
+    fn infer_review_volatility(&self, record: &MemoryRecord) -> f64 {
+        let default_volatility = self.review_policy.profile(record.store).volatility;
+        let text = Self::review_search_text(record);
+        let mut volatility = default_volatility;
+
+        const HIGH: &[&str] = &[
+            "current",
+            "latest",
+            "release",
+            "deployment",
+            "deployed",
+            "production",
+            "dependency",
+            "api",
+            "credential",
+            "permission",
+            "security",
+            "policy",
+            "schedule",
+            "today",
+            "external service",
+            "project status",
+        ];
+        const LOW: &[&str] = &[
+            "preference",
+            "user preference",
+            "likes",
+            "dislikes",
+            "historical",
+            "decision rationale",
+            "stable decision",
+        ];
+
+        if HIGH.iter().any(|needle| text.contains(needle)) {
+            volatility = volatility.max(0.80);
+        } else if LOW.iter().any(|needle| text.contains(needle)) {
+            volatility = volatility.min(0.30);
+        }
+
+        Self::clamp01(volatility)
+    }
+
+    fn infer_review_importance(record: &MemoryRecord) -> f64 {
+        let text = Self::review_search_text(record);
+        let mut importance: f64 = match record.store {
+            StoreType::Semantic | StoreType::Procedural => 0.60,
+            StoreType::Working => 0.40,
+            _ => 0.50,
+        };
+
+        if record.meta.confidence.unwrap_or(0.0) >= 0.85 {
+            importance = importance.max(0.65);
+        }
+        if [
+            "security",
+            "credential",
+            "permission",
+            "release",
+            "deployment",
+            "policy",
+            "decision",
+            "architecture",
+        ]
+        .iter()
+        .any(|needle| text.contains(needle))
+        {
+            importance = importance.max(0.80);
+        }
+
+        Self::clamp01(importance)
+    }
+
+    fn review_source_confidence(&self, record: &MemoryRecord) -> f64 {
+        let default_confidence = self.review_policy.profile(record.store).source_confidence;
+        record
+            .review
+            .source_confidence
+            .or(record.meta.confidence)
+            .unwrap_or(default_confidence)
+            .clamp(0.0, 1.0)
+    }
+
+    fn review_strength(&self, record: &MemoryRecord) -> f64 {
+        let weights = self.review_policy.strength;
+        let divisor = weights.log_normalization_divisor;
+        Self::clamp01(
+            weights.stability * Self::normalize_log(record.fidelity.stability, divisor)
+                + weights.fidelity * record.fidelity.score
+                + weights.reinforcement
+                    * Self::normalize_log(record.fidelity.reinforcement_count as f64, divisor)
+                + weights.access * Self::normalize_log(record.access_count as f64, divisor),
+        )
+    }
+
+    fn compute_review_freshness(
+        &self,
+        record: &MemoryRecord,
+        state: &ReviewState,
+        now: chrono::DateTime<Utc>,
+    ) -> f64 {
+        if state.status == ReviewStatus::Pinned {
+            return state
+                .freshness
+                .max(
+                    state
+                        .source_confidence
+                        .unwrap_or_else(|| self.review_source_confidence(record)),
+                )
+                .clamp(0.0, 1.0);
+        }
+        if state.status == ReviewStatus::Superseded {
+            return 0.0;
+        }
+
+        let source_confidence = state
+            .source_confidence
+            .unwrap_or_else(|| self.review_source_confidence(record));
+        let baseline = state.last_reviewed_at.unwrap_or(record.updated_at);
+        let age_secs = (now - baseline).num_seconds().max(0) as f64;
+        let base_interval_secs = self.review_policy.profile(record.store).base_interval_secs;
+        let half_life = (base_interval_secs as f64 / (1.0 + 6.0 * state.volatility))
+            .max(self.review_policy.min_interval_secs as f64);
+        let time_freshness = 1.0 / (1.0 + age_secs / half_life);
+
+        let contradiction_penalty = if record
+            .meta
+            .context_edges
+            .iter()
+            .any(|edge| edge.relation == MetaRelation::Contradicts)
+        {
+            0.70
+        } else {
+            1.0
+        };
+        let status_penalty = match state.status {
+            ReviewStatus::Stale => 0.50,
+            ReviewStatus::NeedsEvidence => 0.35,
+            _ => 1.0,
+        };
+
+        Self::clamp01(source_confidence * time_freshness * contradiction_penalty * status_penalty)
+    }
+
+    fn effective_review_state(
+        &self,
+        record: &MemoryRecord,
+        now: chrono::DateTime<Utc>,
+    ) -> ReviewState {
+        let mut state = record.review.clone();
+        if state.schema_version == 0 {
+            state.schema_version = 1;
+        }
+        if state.source_confidence.is_none() {
+            state.source_confidence = Some(self.review_source_confidence(record));
+        }
+        if state.status == ReviewStatus::Unknown
+            && state.last_reviewed_at.is_none()
+            && state.next_review_at.is_none()
+        {
+            state.importance = Self::infer_review_importance(record);
+            state.volatility = self.infer_review_volatility(record);
+        }
+        state.importance = Self::clamp01(state.importance);
+        state.volatility = Self::clamp01(state.volatility);
+        state.freshness = self.compute_review_freshness(record, &state, now);
+        state
+    }
+
+    fn next_review_at(
+        &self,
+        record: &MemoryRecord,
+        state: &ReviewState,
+        now: chrono::DateTime<Utc>,
+    ) -> chrono::DateTime<Utc> {
+        let base_interval_secs = self.review_policy.profile(record.store).base_interval_secs;
+        let strength = self.review_strength(record);
+        let strength_multiplier = 1.0 + 4.0 * strength;
+        let volatility_multiplier = 1.0 + 6.0 * state.volatility;
+        let freshness_multiplier = 0.5 + state.freshness;
+        let interval_secs =
+            ((base_interval_secs as f64) * strength_multiplier * freshness_multiplier
+                / volatility_multiplier)
+                .round()
+                .clamp(
+                    self.review_policy.min_interval_secs as f64,
+                    self.review_policy.max_interval_secs as f64,
+                ) as i64;
+        now + ChronoDuration::seconds(interval_secs)
+    }
+
+    fn initialize_review_state(&self, record: &mut MemoryRecord, now: chrono::DateTime<Utc>) {
+        let source_confidence = record
+            .meta
+            .confidence
+            .unwrap_or_else(|| self.review_source_confidence(record));
+        let mut state = ReviewState {
+            schema_version: 1,
+            status: ReviewStatus::Current,
+            importance: Self::infer_review_importance(record),
+            volatility: self.infer_review_volatility(record),
+            freshness: source_confidence,
+            source_confidence: Some(source_confidence),
+            last_reviewed_at: Some(now),
+            next_review_at: None,
+            review_count: 0,
+            stale_count: 0,
+            review_reason: Some("initialized_on_encode".to_string()),
+        };
+        state.freshness = self.compute_review_freshness(record, &state, now);
+        state.next_review_at = Some(self.next_review_at(record, &state, now));
+        record.review = state;
+    }
+
+    fn review_due_reasons(
+        &self,
+        record: &MemoryRecord,
+        state: &ReviewState,
+        now: chrono::DateTime<Utc>,
+    ) -> Vec<String> {
+        if state.status == ReviewStatus::Superseded {
+            return Vec::new();
+        }
+
+        let mut reasons = Vec::new();
+
+        match state.status {
+            ReviewStatus::Unknown => reasons.push("unknown_review_state".to_string()),
+            ReviewStatus::Due => reasons.push("status_due".to_string()),
+            ReviewStatus::Stale => reasons.push("status_stale".to_string()),
+            ReviewStatus::NeedsEvidence => reasons.push("needs_evidence".to_string()),
+            ReviewStatus::Pinned | ReviewStatus::Current | ReviewStatus::Superseded => {}
+        }
+
+        if state
+            .next_review_at
+            .map(|next| now >= next)
+            .unwrap_or(state.status == ReviewStatus::Unknown)
+        {
+            reasons.push("next_review_at_elapsed".to_string());
+        }
+
+        if state.volatility >= 0.75
+            && state
+                .last_reviewed_at
+                .map(|reviewed_at| reviewed_at < record.updated_at)
+                .unwrap_or(true)
+        {
+            reasons.push("high_volatility_unreviewed_update".to_string());
+        }
+
+        if state.freshness < self.review_policy.stale_freshness_threshold {
+            reasons.push("freshness_below_threshold".to_string());
+        }
+
+        reasons.sort();
+        reasons.dedup();
+        reasons
+    }
+
+    fn build_review_candidate(
+        &self,
+        record: &MemoryRecord,
+        state: &ReviewState,
+        reasons: Vec<String>,
+        now: chrono::DateTime<Utc>,
+    ) -> ReviewCandidate {
+        let access_age_secs = (now - record.last_accessed_at).num_seconds().max(0) as f64;
+        let access_recency = 1.0 / (1.0 + access_age_secs / (7.0 * 24.0 * 60.0 * 60.0));
+        let weights = self.review_policy.priority;
+        let status_bonus = match state.status {
+            ReviewStatus::Stale | ReviewStatus::NeedsEvidence => weights.stale_status_bonus,
+            ReviewStatus::Due | ReviewStatus::Unknown => weights.due_status_bonus,
+            _ => 0.0,
+        };
+        let priority = Self::clamp01(
+            weights.importance * state.importance
+                + weights.volatility * state.volatility
+                + weights.freshness_loss * (1.0 - state.freshness)
+                + weights.access_recency * access_recency
+                + weights.strength * self.review_strength(record)
+                + status_bonus,
+        );
+
+        ReviewCandidate {
+            record_id: record.id,
+            store: record.store,
+            priority,
+            status: state.status,
+            importance: state.importance,
+            volatility: state.volatility,
+            freshness: state.freshness,
+            last_reviewed_at: state.last_reviewed_at,
+            next_review_at: state.next_review_at,
+            reasons,
+        }
+    }
+
+    fn annotate_and_adjust_recall(
+        &self,
+        record: &mut MemoryRecord,
+        relevance: &mut f64,
+        now: chrono::DateTime<Utc>,
+    ) {
+        let mut state = self.effective_review_state(record, now);
+        let reasons = self.review_due_reasons(record, &state, now);
+        if state.status == ReviewStatus::Current || state.status == ReviewStatus::Unknown {
+            if state.freshness < self.review_policy.stale_freshness_threshold {
+                state.status = ReviewStatus::Stale;
+            } else if !reasons.is_empty() {
+                state.status = ReviewStatus::Due;
+            }
+        }
+
+        let weights = self.review_policy.recall;
+        let bounded_usage_prior = weights.usage_prior
+            * Self::normalize_log(
+                record.access_count as f64,
+                self.review_policy.strength.log_normalization_divisor,
+            );
+        let bounded_freshness_bonus = weights.freshness_bonus * state.freshness;
+        let stale_penalty = match state.status {
+            ReviewStatus::Superseded => weights.superseded_penalty,
+            ReviewStatus::Stale | ReviewStatus::NeedsEvidence => weights.stale_penalty,
+            ReviewStatus::Due | ReviewStatus::Unknown => weights.due_penalty,
+            ReviewStatus::Current | ReviewStatus::Pinned => 0.0,
+        };
+
+        *relevance += bounded_usage_prior + bounded_freshness_bonus - stale_penalty;
+        record.review = state;
+    }
+
+    async fn persist_reviewed_record(&self, record: &MemoryRecord) -> Result<(), CerememoryError> {
+        dispatch_store!(self, record.store, store(record.clone()))?;
+        Ok(())
     }
 
     fn build_dream_summary_meta(
@@ -2181,6 +2851,7 @@ impl CerememoryEngine {
             associations: Vec::new(),
             metadata: Self::build_record_metadata(context, metadata),
             meta: Self::build_record_meta(meta, "encode.store"),
+            review: ReviewState::default(),
             version: 1,
         };
 
@@ -2321,6 +2992,8 @@ impl CerememoryEngine {
             }
         }
 
+        let now = Utc::now();
+        self.initialize_review_state(&mut record, now);
         record.validate()?;
         let id = record.id;
         let fidelity = record.fidelity.score;
@@ -2711,6 +3384,11 @@ impl CerememoryEngine {
             if let Some(activation) = activated_ids.get(&record.id) {
                 *relevance += activation * 0.3;
             }
+        }
+
+        let review_now = Utc::now();
+        for (record, relevance) in &mut candidates {
+            self.annotate_and_adjust_recall(record, relevance, review_now);
         }
 
         // Final filter pass: catches index-search results outside the temporal
@@ -3320,6 +3998,7 @@ impl CerememoryEngine {
                 Self::attach_summary_semantic_link(&mut summary_record, semantic_record.id);
             }
 
+            self.initialize_review_state(&mut summary_record, dreamed_at);
             let summary_id = summary_record.id;
             created_ids.push(summary_id);
             dispatch_store!(self, StoreType::Episodic, store(summary_record.clone()))?;
@@ -3342,6 +4021,7 @@ impl CerememoryEngine {
                     created_at: dreamed_at,
                     last_co_activation: dreamed_at,
                 });
+                self.initialize_review_state(&mut semantic_record, dreamed_at);
                 let semantic_id = semantic_record.id;
                 created_ids.push(semantic_id);
                 if let Err(err) =
@@ -3538,6 +4218,10 @@ impl CerememoryEngine {
             let mut semantic_record = record.clone();
             semantic_record.store = StoreType::Semantic;
             semantic_record.id = Uuid::now_v7();
+            semantic_record.review.volatility = self.infer_review_volatility(&semantic_record);
+            semantic_record.review.importance = Self::infer_review_importance(&semantic_record);
+            semantic_record.review.next_review_at =
+                Some(self.next_review_at(&semantic_record, &semantic_record.review, Utc::now()));
 
             // Generate summary: use LLM if available, otherwise truncate
             if semantic_record.content.summary.is_none() {
@@ -3752,6 +4436,280 @@ impl CerememoryEngine {
         )?;
 
         Ok(response)
+    }
+
+    /// lifecycle.review_tick — mark and return memories due for freshness review.
+    pub async fn lifecycle_review_tick(
+        &self,
+        req: ReviewTickRequest,
+    ) -> Result<ReviewTickResponse, CerememoryError> {
+        let now = req.now.unwrap_or_else(Utc::now);
+        let stores = req.stores.as_deref().unwrap_or(&ALL_STORES);
+        let mut records_scanned = 0u32;
+        let mut candidates: Vec<(MemoryRecord, ReviewCandidate)> = Vec::new();
+
+        for &store_type in stores {
+            let records = dispatch_store!(self, store_type, get_all())?;
+            for record in records {
+                records_scanned += 1;
+                let state = self.effective_review_state(&record, now);
+                if state.status == ReviewStatus::Pinned && !req.include_pinned {
+                    continue;
+                }
+                let reasons = self.review_due_reasons(&record, &state, now);
+                if reasons.is_empty() {
+                    continue;
+                }
+                let candidate = self.build_review_candidate(&record, &state, reasons, now);
+                candidates.push((record, candidate));
+            }
+        }
+
+        candidates.sort_by(|(_, a), (_, b)| {
+            b.priority
+                .partial_cmp(&a.priority)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.record_id.cmp(&b.record_id))
+        });
+        candidates.truncate(req.limit as usize);
+
+        let mut marked = 0u32;
+        let mut marked_ids = Vec::new();
+        let mut marked_stores = Vec::new();
+        if !req.dry_run {
+            for (record, candidate) in &mut candidates {
+                let mut state = self.effective_review_state(record, now);
+                if state.status == ReviewStatus::Pinned {
+                    continue;
+                }
+                let should_mark_due =
+                    matches!(state.status, ReviewStatus::Current | ReviewStatus::Unknown);
+                if !should_mark_due {
+                    continue;
+                }
+                state.status = ReviewStatus::Due;
+                state.review_reason = Some(candidate.reasons.join(","));
+                record.review = state;
+                self.persist_reviewed_record(record).await?;
+                candidate.status = record.review.status;
+                candidate.freshness = record.review.freshness;
+                candidate.last_reviewed_at = record.review.last_reviewed_at;
+                candidate.next_review_at = record.review.next_review_at;
+                marked_ids.push(record.id);
+                marked_stores.push(record.store);
+                marked += 1;
+            }
+        }
+
+        let response = ReviewTickResponse {
+            candidates: candidates
+                .into_iter()
+                .map(|(_, candidate)| candidate)
+                .collect(),
+            records_scanned,
+            records_marked_due: marked,
+        };
+
+        if marked > 0 {
+            self.audit_event(
+                "lifecycle.review_tick",
+                marked_ids,
+                marked_stores,
+                serde_json::json!({
+                    "records_scanned": records_scanned,
+                    "records_marked_due": marked,
+                    "dry_run": req.dry_run,
+                }),
+            )?;
+        }
+
+        Ok(response)
+    }
+
+    /// lifecycle.record_review — persist the outcome of an explicit freshness review.
+    pub async fn lifecycle_record_review(
+        &self,
+        req: RecordReviewRequest,
+    ) -> Result<RecordReviewResponse, CerememoryError> {
+        Self::validate_optional_unit_interval(req.freshness, "review freshness")?;
+        Self::validate_optional_unit_interval(req.importance, "review importance")?;
+        Self::validate_optional_unit_interval(req.volatility, "review volatility")?;
+        Self::validate_optional_unit_interval(req.source_confidence, "review source_confidence")?;
+
+        let now = req.reviewed_at.unwrap_or_else(Utc::now);
+        let (mut record, store_type) = self
+            .get_store_record(&req.record_id)
+            .await?
+            .ok_or_else(|| CerememoryError::RecordNotFound(req.record_id.to_string()))?;
+
+        let relation_target = if let Some(target_id) = req.superseded_by {
+            if !matches!(
+                req.outcome,
+                ReviewOutcome::Superseded | ReviewOutcome::Contradicted
+            ) {
+                return Err(CerememoryError::Validation(
+                    "superseded_by is only valid for superseded or contradicted review outcomes"
+                        .to_string(),
+                ));
+            }
+            if target_id == record.id || target_id.is_nil() {
+                return Err(CerememoryError::Validation(
+                    "superseded_by must reference a different, non-nil record".to_string(),
+                ));
+            }
+            self.get_store_record(&target_id)
+                .await?
+                .ok_or_else(|| CerememoryError::RecordNotFound(target_id.to_string()))?;
+            Some(target_id)
+        } else {
+            None
+        };
+
+        let content_changed = req.updated_content.is_some();
+        let metadata_changed = req.updated_metadata.is_some();
+        let meta_changed = req.updated_meta.is_some();
+        if content_changed || metadata_changed || meta_changed {
+            let update_meta = req
+                .updated_meta
+                .clone()
+                .map(|meta| Self::build_record_meta(Some(meta), "lifecycle.record_review"));
+            record.apply_updates(
+                req.updated_content.clone(),
+                None,
+                req.updated_metadata.clone(),
+                update_meta,
+            );
+        }
+
+        let mut state = self.effective_review_state(&record, now);
+        if let Some(importance) = req.importance {
+            state.importance = Self::clamp01(importance);
+        }
+        if let Some(volatility) = req.volatility {
+            state.volatility = Self::clamp01(volatility);
+        }
+        if let Some(source_confidence) = req.source_confidence {
+            state.source_confidence = Some(Self::clamp01(source_confidence));
+        }
+        state.last_reviewed_at = Some(now);
+        state.review_count = state.review_count.saturating_add(1);
+        state.review_reason = req.review_reason.clone();
+
+        match req.outcome {
+            ReviewOutcome::Confirmed => {
+                state.status = ReviewStatus::Current;
+                state.freshness = req
+                    .freshness
+                    .map(Self::clamp01)
+                    .unwrap_or_else(|| state.source_confidence.unwrap_or(0.85).max(0.85));
+                state.volatility = (state.volatility * 0.95).clamp(0.0, 1.0);
+            }
+            ReviewOutcome::Updated => {
+                state.status = ReviewStatus::Current;
+                state.freshness = req
+                    .freshness
+                    .map(Self::clamp01)
+                    .unwrap_or_else(|| state.source_confidence.unwrap_or(0.85).max(0.85));
+                record.updated_at = now;
+            }
+            ReviewOutcome::Superseded => {
+                state.status = ReviewStatus::Superseded;
+                state.freshness = 0.0;
+                state.stale_count = state.stale_count.saturating_add(1);
+                if let Some(target_id) = relation_target {
+                    record.meta.context_edges.push(MetaEdge {
+                        source_id: Some(record.id),
+                        target_id,
+                        relation: MetaRelation::SupersededBy,
+                        rationale: Some(
+                            "This memory was explicitly marked as superseded during review."
+                                .to_string(),
+                        ),
+                        evidence: Vec::new(),
+                        confidence: Some(1.0),
+                        created_at: Some(now),
+                    });
+                }
+            }
+            ReviewOutcome::Contradicted => {
+                state.status = ReviewStatus::Stale;
+                state.freshness = req.freshness.map(Self::clamp01).unwrap_or(0.10);
+                state.stale_count = state.stale_count.saturating_add(1);
+                if let Some(target_id) = relation_target {
+                    record.meta.context_edges.push(MetaEdge {
+                        source_id: Some(record.id),
+                        target_id,
+                        relation: MetaRelation::Contradicts,
+                        rationale: Some(
+                            "This memory was explicitly marked as contradicted during review."
+                                .to_string(),
+                        ),
+                        evidence: Vec::new(),
+                        confidence: Some(1.0),
+                        created_at: Some(now),
+                    });
+                }
+            }
+            ReviewOutcome::NeedsEvidence => {
+                state.status = ReviewStatus::NeedsEvidence;
+                state.freshness = req.freshness.map(Self::clamp01).unwrap_or(0.25);
+                state.stale_count = state.stale_count.saturating_add(1);
+            }
+            ReviewOutcome::Pinned => {
+                state.status = ReviewStatus::Pinned;
+                state.freshness = req
+                    .freshness
+                    .map(Self::clamp01)
+                    .unwrap_or_else(|| state.freshness.max(0.75));
+            }
+            ReviewOutcome::Unpinned => {
+                state.status = ReviewStatus::Current;
+                state.freshness = req
+                    .freshness
+                    .map(Self::clamp01)
+                    .unwrap_or_else(|| state.freshness.max(0.65));
+            }
+        }
+
+        state.next_review_at = if state.status == ReviewStatus::Superseded {
+            None
+        } else {
+            Some(self.next_review_at(&record, &state, now))
+        };
+        record.review = state.clone();
+        record.validate()?;
+
+        self.persist_reviewed_record(&record).await?;
+        if content_changed || metadata_changed || meta_changed {
+            if let Err(e) = self.index_record(&record) {
+                warn!(error = %e, record_id = %record.id, "Failed to update indexes after review");
+            }
+        }
+
+        self.audit_event(
+            "lifecycle.record_review",
+            vec![record.id],
+            vec![store_type],
+            serde_json::json!({
+                "record_id": record.id,
+                "store": store_type,
+                "outcome": req.outcome,
+                "status": state.status,
+                "freshness": state.freshness,
+                "superseded_by": req.superseded_by,
+                "content_changed": content_changed,
+                "metadata_changed": metadata_changed,
+                "meta_changed": meta_changed,
+            }),
+        )?;
+
+        Ok(RecordReviewResponse {
+            record_id: record.id,
+            status: state.status,
+            freshness: state.freshness,
+            next_review_at: state.next_review_at,
+            review_count: state.review_count,
+        })
     }
 
     /// lifecycle.set_mode (CMP Spec §5.3).
@@ -4169,15 +5127,68 @@ impl CerememoryEngine {
         })
     }
 
+    /// introspect.review_queue — preview memories due for freshness review.
+    pub async fn introspect_review_queue(
+        &self,
+        req: ReviewQueueRequest,
+    ) -> Result<ReviewQueueResponse, CerememoryError> {
+        let now = req.now.unwrap_or_else(Utc::now);
+        let stores = req.stores.as_deref().unwrap_or(&ALL_STORES);
+        let mut records_scanned = 0u32;
+        let mut candidates = Vec::new();
+
+        for &store_type in stores {
+            let records = dispatch_store!(self, store_type, get_all())?;
+            for record in records {
+                records_scanned += 1;
+                let state = self.effective_review_state(&record, now);
+                if state.status == ReviewStatus::Pinned
+                    && !req.include_pinned
+                    && !req
+                        .statuses
+                        .as_ref()
+                        .is_some_and(|statuses| statuses.contains(&ReviewStatus::Pinned))
+                {
+                    continue;
+                }
+                if let Some(statuses) = &req.statuses {
+                    if !statuses.contains(&state.status) {
+                        continue;
+                    }
+                }
+
+                let reasons = self.review_due_reasons(&record, &state, now);
+                if req.statuses.is_none() && reasons.is_empty() {
+                    continue;
+                }
+                candidates.push(self.build_review_candidate(&record, &state, reasons, now));
+            }
+        }
+
+        candidates.sort_by(|a, b| {
+            b.priority
+                .partial_cmp(&a.priority)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.record_id.cmp(&b.record_id))
+        });
+        candidates.truncate(req.limit as usize);
+
+        Ok(ReviewQueueResponse {
+            candidates,
+            records_scanned,
+        })
+    }
+
     /// introspect.record (CMP Spec §6.2).
     pub async fn introspect_record(
         &self,
         req: RecordIntrospectRequest,
     ) -> Result<MemoryRecord, CerememoryError> {
-        let (record, _) = self
+        let (mut record, _) = self
             .get_store_record(&req.record_id)
             .await?
             .ok_or_else(|| CerememoryError::RecordNotFound(req.record_id.to_string()))?;
+        record.review = self.effective_review_state(&record, Utc::now());
 
         Ok(record)
     }
@@ -6144,6 +7155,617 @@ mod tests {
         assert!(!stats.background_dream_enabled);
         assert_eq!(stats.raw_journal_records, 1);
         assert_eq!(stats.raw_journal_pending_dream, 1);
+    }
+
+    #[tokio::test]
+    async fn review_tick_marks_elapsed_records_due() {
+        let engine = make_engine().await;
+
+        let stored = engine
+            .encode_store(text_store_req(
+                "current production deployment status",
+                Some(StoreType::Semantic),
+            ))
+            .await
+            .unwrap();
+
+        let tick = engine
+            .lifecycle_review_tick(ReviewTickRequest {
+                header: None,
+                stores: Some(vec![StoreType::Semantic]),
+                now: Some(Utc::now() + ChronoDuration::days(365)),
+                limit: 10,
+                dry_run: false,
+                include_pinned: false,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(tick.records_scanned, 1);
+        assert_eq!(tick.records_marked_due, 1);
+        assert_eq!(tick.candidates.len(), 1);
+        assert_eq!(tick.candidates[0].record_id, stored.record_id);
+        assert_eq!(tick.candidates[0].status, ReviewStatus::Due);
+        assert!(tick.candidates[0]
+            .reasons
+            .iter()
+            .any(|reason| reason == "next_review_at_elapsed"));
+
+        let record = engine
+            .introspect_record(RecordIntrospectRequest {
+                header: None,
+                record_id: stored.record_id,
+                include_history: false,
+                include_associations: false,
+                include_versions: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(record.review.status, ReviewStatus::Due);
+        assert!(record
+            .review
+            .review_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("next_review_at_elapsed"));
+    }
+
+    #[tokio::test]
+    async fn record_review_confirmed_schedules_next_review() {
+        let engine = make_engine().await;
+        let stored = engine
+            .encode_store(text_store_req(
+                "stable architecture decision",
+                Some(StoreType::Semantic),
+            ))
+            .await
+            .unwrap();
+        let reviewed_at = Utc::now() + ChronoDuration::minutes(1);
+
+        let reviewed = engine
+            .lifecycle_record_review(RecordReviewRequest {
+                header: None,
+                record_id: stored.record_id,
+                outcome: ReviewOutcome::Confirmed,
+                reviewed_at: Some(reviewed_at),
+                freshness: Some(0.92),
+                importance: Some(0.70),
+                volatility: Some(0.20),
+                source_confidence: Some(0.88),
+                review_reason: Some("operator confirmed still accurate".to_string()),
+                superseded_by: None,
+                updated_content: None,
+                updated_metadata: None,
+                updated_meta: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(reviewed.status, ReviewStatus::Current);
+        assert_eq!(reviewed.review_count, 1);
+        assert!((reviewed.freshness - 0.92).abs() < f64::EPSILON);
+        assert!(reviewed.next_review_at.unwrap() > reviewed_at);
+
+        let record = engine
+            .introspect_record(RecordIntrospectRequest {
+                header: None,
+                record_id: stored.record_id,
+                include_history: false,
+                include_associations: false,
+                include_versions: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(record.review.status, ReviewStatus::Current);
+        assert_eq!(record.review.review_count, 1);
+        assert_eq!(
+            record.review.review_reason.as_deref(),
+            Some("operator confirmed still accurate")
+        );
+    }
+
+    #[tokio::test]
+    async fn record_review_rejects_invalid_scalar_inputs() {
+        let engine = make_engine().await;
+        let stored = engine
+            .encode_store(text_store_req(
+                "invalid freshness",
+                Some(StoreType::Semantic),
+            ))
+            .await
+            .unwrap();
+
+        let err = engine
+            .lifecycle_record_review(RecordReviewRequest {
+                header: None,
+                record_id: stored.record_id,
+                outcome: ReviewOutcome::Confirmed,
+                reviewed_at: None,
+                freshness: Some(1.5),
+                importance: None,
+                volatility: None,
+                source_confidence: None,
+                review_reason: None,
+                superseded_by: None,
+                updated_content: None,
+                updated_metadata: None,
+                updated_meta: None,
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            CerememoryError::Validation(msg) if msg.contains("review freshness")
+        ));
+
+        let record = engine
+            .introspect_record(RecordIntrospectRequest {
+                header: None,
+                record_id: stored.record_id,
+                include_history: false,
+                include_associations: false,
+                include_versions: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(record.review.review_count, 0);
+    }
+
+    #[test]
+    fn engine_rejects_invalid_review_policy() {
+        let policy = ReviewPolicy {
+            min_interval_secs: 3600,
+            max_interval_secs: 60,
+            ..ReviewPolicy::default()
+        };
+
+        let result = CerememoryEngine::new(EngineConfig {
+            review_policy: policy,
+            ..EngineConfig::default()
+        });
+
+        assert!(matches!(
+            result,
+            Err(CerememoryError::Validation(msg)) if msg.contains("max_interval_secs")
+        ));
+    }
+
+    #[test]
+    fn engine_rejects_oversized_review_policy_interval() {
+        let policy = ReviewPolicy {
+            max_interval_secs: REVIEW_MAX_CONFIGURABLE_INTERVAL_SECS + 1,
+            ..ReviewPolicy::default()
+        };
+
+        let result = CerememoryEngine::new(EngineConfig {
+            review_policy: policy,
+            ..EngineConfig::default()
+        });
+
+        assert!(matches!(
+            result,
+            Err(CerememoryError::Validation(msg)) if msg.contains("max_interval_secs")
+        ));
+    }
+
+    #[test]
+    fn engine_rejects_non_finite_review_policy_weights() {
+        let policy = ReviewPolicy {
+            priority: ReviewPriorityWeights {
+                importance: f64::INFINITY,
+                ..ReviewPriorityWeights::default()
+            },
+            ..ReviewPolicy::default()
+        };
+
+        let result = CerememoryEngine::new(EngineConfig {
+            review_policy: policy,
+            ..EngineConfig::default()
+        });
+
+        assert!(matches!(
+            result,
+            Err(CerememoryError::Validation(msg)) if msg.contains("review priority importance")
+        ));
+    }
+
+    #[tokio::test]
+    async fn review_policy_controls_next_review_interval() {
+        let policy = ReviewPolicy {
+            min_interval_secs: 60,
+            max_interval_secs: 3_600,
+            semantic: ReviewStoreProfile {
+                source_confidence: 0.75,
+                volatility: 0.35,
+                base_interval_secs: 86_400,
+            },
+            ..ReviewPolicy::default()
+        };
+        let engine = CerememoryEngine::new(EngineConfig {
+            review_policy: policy,
+            ..EngineConfig::default()
+        })
+        .unwrap();
+
+        let stored = engine
+            .encode_store(text_store_req(
+                "policy controlled review interval",
+                Some(StoreType::Semantic),
+            ))
+            .await
+            .unwrap();
+
+        let record = engine
+            .introspect_record(RecordIntrospectRequest {
+                header: None,
+                record_id: stored.record_id,
+                include_history: false,
+                include_associations: false,
+                include_versions: false,
+            })
+            .await
+            .unwrap();
+
+        let reviewed_at = record.review.last_reviewed_at.unwrap();
+        let next_review_at = record.review.next_review_at.unwrap();
+        assert!(next_review_at > reviewed_at);
+        assert!((next_review_at - reviewed_at).num_seconds() <= 3_600);
+    }
+
+    #[tokio::test]
+    async fn record_review_meta_update_refreshes_index() {
+        let engine = make_engine().await;
+        let stored = engine
+            .encode_store(text_store_req(
+                "review meta base",
+                Some(StoreType::Semantic),
+            ))
+            .await
+            .unwrap();
+
+        assert!(engine
+            .text_index
+            .search("reviewtagomega", Some(&[StoreType::Semantic]), 10)
+            .unwrap()
+            .is_empty());
+
+        let mut meta = MetaMemory::inferred(
+            "review",
+            "reviewtagomega evidence was attached during freshness review",
+            Vec::new(),
+        );
+        meta.tags.push("reviewtagomega".to_string());
+
+        engine
+            .lifecycle_record_review(RecordReviewRequest {
+                header: None,
+                record_id: stored.record_id,
+                outcome: ReviewOutcome::Updated,
+                reviewed_at: None,
+                freshness: None,
+                importance: None,
+                volatility: None,
+                source_confidence: None,
+                review_reason: Some("meta gained searchable review evidence".to_string()),
+                superseded_by: None,
+                updated_content: None,
+                updated_metadata: None,
+                updated_meta: Some(meta),
+            })
+            .await
+            .unwrap();
+
+        let hits = engine
+            .text_index
+            .search("reviewtagomega", Some(&[StoreType::Semantic]), 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].record_id, stored.record_id);
+    }
+
+    #[tokio::test]
+    async fn review_queue_filters_status_without_mutating() {
+        let engine = make_engine().await;
+        let stored = engine
+            .encode_store(text_store_req(
+                "external API contract needs evidence",
+                Some(StoreType::Semantic),
+            ))
+            .await
+            .unwrap();
+
+        engine
+            .lifecycle_record_review(RecordReviewRequest {
+                header: None,
+                record_id: stored.record_id,
+                outcome: ReviewOutcome::NeedsEvidence,
+                reviewed_at: None,
+                freshness: Some(0.20),
+                importance: Some(0.90),
+                volatility: Some(0.85),
+                source_confidence: Some(0.60),
+                review_reason: Some("source may have changed".to_string()),
+                superseded_by: None,
+                updated_content: None,
+                updated_metadata: None,
+                updated_meta: None,
+            })
+            .await
+            .unwrap();
+
+        let queue = engine
+            .introspect_review_queue(ReviewQueueRequest {
+                header: None,
+                stores: Some(vec![StoreType::Semantic]),
+                now: None,
+                limit: 10,
+                include_pinned: false,
+                statuses: Some(vec![ReviewStatus::NeedsEvidence]),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(queue.records_scanned, 1);
+        assert_eq!(queue.candidates.len(), 1);
+        assert_eq!(queue.candidates[0].record_id, stored.record_id);
+        assert_eq!(queue.candidates[0].status, ReviewStatus::NeedsEvidence);
+
+        let record = engine
+            .introspect_record(RecordIntrospectRequest {
+                header: None,
+                record_id: stored.record_id,
+                include_history: false,
+                include_associations: false,
+                include_versions: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(record.review.status, ReviewStatus::NeedsEvidence);
+        assert_eq!(record.review.review_count, 1);
+    }
+
+    #[tokio::test]
+    async fn review_tick_does_not_count_already_reviewable_records_as_newly_due() {
+        let engine = make_engine().await;
+        let stored = engine
+            .encode_store(text_store_req(
+                "already needs evidence",
+                Some(StoreType::Semantic),
+            ))
+            .await
+            .unwrap();
+
+        engine
+            .lifecycle_record_review(RecordReviewRequest {
+                header: None,
+                record_id: stored.record_id,
+                outcome: ReviewOutcome::NeedsEvidence,
+                reviewed_at: None,
+                freshness: Some(0.20),
+                importance: None,
+                volatility: None,
+                source_confidence: None,
+                review_reason: None,
+                superseded_by: None,
+                updated_content: None,
+                updated_metadata: None,
+                updated_meta: None,
+            })
+            .await
+            .unwrap();
+
+        let tick = engine
+            .lifecycle_review_tick(ReviewTickRequest {
+                header: None,
+                stores: Some(vec![StoreType::Semantic]),
+                now: Some(Utc::now() + ChronoDuration::days(365)),
+                limit: 10,
+                dry_run: false,
+                include_pinned: false,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(tick.candidates.len(), 1);
+        assert_eq!(tick.candidates[0].status, ReviewStatus::NeedsEvidence);
+        assert_eq!(tick.records_marked_due, 0);
+    }
+
+    #[tokio::test]
+    async fn superseded_record_stays_out_of_default_review_queue() {
+        let engine = make_engine().await;
+        let old = engine
+            .encode_store(text_store_req(
+                "obsolete endpoint",
+                Some(StoreType::Semantic),
+            ))
+            .await
+            .unwrap();
+        let new = engine
+            .encode_store(text_store_req(
+                "current endpoint",
+                Some(StoreType::Semantic),
+            ))
+            .await
+            .unwrap();
+
+        let reviewed = engine
+            .lifecycle_record_review(RecordReviewRequest {
+                header: None,
+                record_id: old.record_id,
+                outcome: ReviewOutcome::Superseded,
+                reviewed_at: None,
+                freshness: None,
+                importance: None,
+                volatility: None,
+                source_confidence: None,
+                review_reason: Some("new endpoint supersedes the old one".to_string()),
+                superseded_by: Some(new.record_id),
+                updated_content: None,
+                updated_metadata: None,
+                updated_meta: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(reviewed.status, ReviewStatus::Superseded);
+        assert!(reviewed.next_review_at.is_none());
+
+        let queue = engine
+            .introspect_review_queue(ReviewQueueRequest {
+                header: None,
+                stores: Some(vec![StoreType::Semantic]),
+                now: Some(Utc::now() + ChronoDuration::days(365)),
+                limit: 10,
+                include_pinned: false,
+                statuses: None,
+            })
+            .await
+            .unwrap();
+        assert!(!queue
+            .candidates
+            .iter()
+            .any(|candidate| candidate.record_id == old.record_id));
+
+        let explicit = engine
+            .introspect_review_queue(ReviewQueueRequest {
+                header: None,
+                stores: Some(vec![StoreType::Semantic]),
+                now: None,
+                limit: 10,
+                include_pinned: false,
+                statuses: Some(vec![ReviewStatus::Superseded]),
+            })
+            .await
+            .unwrap();
+        assert_eq!(explicit.candidates.len(), 1);
+        assert_eq!(explicit.candidates[0].record_id, old.record_id);
+        assert!(explicit.candidates[0].reasons.is_empty());
+
+        let record = engine
+            .introspect_record(RecordIntrospectRequest {
+                header: None,
+                record_id: old.record_id,
+                include_history: false,
+                include_associations: false,
+                include_versions: false,
+            })
+            .await
+            .unwrap();
+        assert!(record
+            .meta
+            .context_edges
+            .iter()
+            .any(|edge| edge.relation == MetaRelation::SupersededBy
+                && edge.target_id == new.record_id));
+    }
+
+    #[tokio::test]
+    async fn record_review_rejects_missing_relation_target() {
+        let engine = make_engine().await;
+        let stored = engine
+            .encode_store(text_store_req(
+                "needs valid superseding target",
+                Some(StoreType::Semantic),
+            ))
+            .await
+            .unwrap();
+        let missing_id = Uuid::now_v7();
+
+        let err = engine
+            .lifecycle_record_review(RecordReviewRequest {
+                header: None,
+                record_id: stored.record_id,
+                outcome: ReviewOutcome::Superseded,
+                reviewed_at: None,
+                freshness: None,
+                importance: None,
+                volatility: None,
+                source_confidence: None,
+                review_reason: None,
+                superseded_by: Some(missing_id),
+                updated_content: None,
+                updated_metadata: None,
+                updated_meta: None,
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            CerememoryError::RecordNotFound(id) if id == missing_id.to_string()
+        ));
+
+        let record = engine
+            .introspect_record(RecordIntrospectRequest {
+                header: None,
+                record_id: stored.record_id,
+                include_history: false,
+                include_associations: false,
+                include_versions: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(record.review.status, ReviewStatus::Current);
+        assert!(record.meta.context_edges.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recall_returns_review_annotation_for_stale_records() {
+        let engine = make_engine().await;
+        let text = "production deployment status alpha requires verification";
+        let stored = engine
+            .encode_store(text_store_req(text, Some(StoreType::Semantic)))
+            .await
+            .unwrap();
+
+        engine
+            .lifecycle_record_review(RecordReviewRequest {
+                header: None,
+                record_id: stored.record_id,
+                outcome: ReviewOutcome::NeedsEvidence,
+                reviewed_at: None,
+                freshness: Some(0.15),
+                importance: Some(0.95),
+                volatility: Some(0.95),
+                source_confidence: Some(0.55),
+                review_reason: Some("deployment status should be rechecked".to_string()),
+                superseded_by: None,
+                updated_content: None,
+                updated_metadata: None,
+                updated_meta: None,
+            })
+            .await
+            .unwrap();
+
+        let recalled = engine
+            .recall_query(RecallQueryRequest {
+                header: None,
+                cue: RecallCue {
+                    text: Some("deployment status alpha".to_string()),
+                    ..Default::default()
+                },
+                stores: Some(vec![StoreType::Semantic]),
+                limit: 10,
+                min_fidelity: None,
+                include_decayed: false,
+                reconsolidate: false,
+                activation_depth: 0,
+                recall_mode: RecallMode::Perfect,
+            })
+            .await
+            .unwrap();
+
+        let recalled_memory = recalled
+            .memories
+            .iter()
+            .find(|memory| memory.record.id == stored.record_id)
+            .expect("reviewed memory should still be recallable");
+        assert_eq!(
+            recalled_memory.record.review.status,
+            ReviewStatus::NeedsEvidence
+        );
+        assert!(recalled_memory.record.review.freshness <= REVIEW_FRESHNESS_STALE_THRESHOLD);
     }
 
     #[tokio::test]

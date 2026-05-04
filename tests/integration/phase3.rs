@@ -187,6 +187,7 @@ async fn emotional_intensity_query() {
         associations: Vec::new(),
         metadata: serde_json::Value::Object(serde_json::Map::new()),
         meta: MetaMemory::unavailable("test"),
+        review: ReviewState::default(),
         version: 1,
     };
 
@@ -208,6 +209,7 @@ async fn emotional_intensity_query() {
         associations: Vec::new(),
         metadata: serde_json::Value::Object(serde_json::Map::new()),
         meta: MetaMemory::unavailable("test"),
+        review: ReviewState::default(),
         version: 1,
     };
 
@@ -229,6 +231,7 @@ async fn emotional_intensity_query() {
         associations: Vec::new(),
         metadata: serde_json::Value::Object(serde_json::Map::new()),
         meta: MetaMemory::unavailable("test"),
+        review: ReviewState::default(),
         version: 1,
     };
 

@@ -524,6 +524,109 @@ pub struct DecayTickResponse {
     pub records_pruned: u32,
 }
 
+/// lifecycle.review_tick request — mark and return memories due for freshness review.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewTickRequest {
+    #[serde(default)]
+    pub header: Option<CMPHeader>,
+    #[serde(default)]
+    pub stores: Option<Vec<StoreType>>,
+    #[serde(default)]
+    pub now: Option<DateTime<Utc>>,
+    #[serde(default = "default_recall_limit")]
+    pub limit: u32,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub include_pinned: bool,
+}
+
+/// A curated memory due for freshness review.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewCandidate {
+    pub record_id: Uuid,
+    pub store: StoreType,
+    pub priority: f64,
+    pub status: ReviewStatus,
+    pub importance: f64,
+    pub volatility: f64,
+    pub freshness: f64,
+    pub last_reviewed_at: Option<DateTime<Utc>>,
+    pub next_review_at: Option<DateTime<Utc>>,
+    pub reasons: Vec<String>,
+}
+
+/// lifecycle.review_tick response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewTickResponse {
+    pub candidates: Vec<ReviewCandidate>,
+    pub records_scanned: u32,
+    pub records_marked_due: u32,
+}
+
+/// lifecycle.record_review request — persist the outcome of an explicit review.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordReviewRequest {
+    #[serde(default)]
+    pub header: Option<CMPHeader>,
+    pub record_id: Uuid,
+    pub outcome: ReviewOutcome,
+    #[serde(default)]
+    pub reviewed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub freshness: Option<f64>,
+    #[serde(default)]
+    pub importance: Option<f64>,
+    #[serde(default)]
+    pub volatility: Option<f64>,
+    #[serde(default)]
+    pub source_confidence: Option<f64>,
+    #[serde(default)]
+    pub review_reason: Option<String>,
+    #[serde(default)]
+    pub superseded_by: Option<Uuid>,
+    #[serde(default)]
+    pub updated_content: Option<MemoryContent>,
+    #[serde(default)]
+    pub updated_metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    pub updated_meta: Option<MetaMemory>,
+}
+
+/// lifecycle.record_review response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordReviewResponse {
+    pub record_id: Uuid,
+    pub status: ReviewStatus,
+    pub freshness: f64,
+    pub next_review_at: Option<DateTime<Utc>>,
+    pub review_count: u32,
+}
+
+/// introspect.review_queue request — preview memories that are due or otherwise reviewable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewQueueRequest {
+    #[serde(default)]
+    pub header: Option<CMPHeader>,
+    #[serde(default)]
+    pub stores: Option<Vec<StoreType>>,
+    #[serde(default)]
+    pub now: Option<DateTime<Utc>>,
+    #[serde(default = "default_recall_limit")]
+    pub limit: u32,
+    #[serde(default)]
+    pub include_pinned: bool,
+    #[serde(default)]
+    pub statuses: Option<Vec<ReviewStatus>>,
+}
+
+/// introspect.review_queue response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewQueueResponse {
+    pub candidates: Vec<ReviewCandidate>,
+    pub records_scanned: u32,
+}
+
 /// lifecycle.set_mode request (CMP Spec §5.3).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetModeRequest {

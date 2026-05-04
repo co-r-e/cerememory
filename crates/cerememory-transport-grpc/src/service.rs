@@ -254,6 +254,36 @@ impl CerememoryService for CerememoryGrpcService {
         }))
     }
 
+    async fn review_tick(
+        &self,
+        request: Request<proto::ReviewTickRequest>,
+    ) -> Result<Response<proto::ReviewTickResponse>, Status> {
+        let req = from_json(&request.into_inner().json_payload)?;
+        let resp = self
+            .engine
+            .lifecycle_review_tick(req)
+            .await
+            .map_err(to_status)?;
+        Ok(Response::new(proto::ReviewTickResponse {
+            json_payload: to_json(&resp)?,
+        }))
+    }
+
+    async fn record_review(
+        &self,
+        request: Request<proto::RecordReviewRequest>,
+    ) -> Result<Response<proto::RecordReviewResponse>, Status> {
+        let req = from_json(&request.into_inner().json_payload)?;
+        let resp = self
+            .engine
+            .lifecycle_record_review(req)
+            .await
+            .map_err(to_status)?;
+        Ok(Response::new(proto::RecordReviewResponse {
+            json_payload: to_json(&resp)?,
+        }))
+    }
+
     async fn set_mode(
         &self,
         request: Request<proto::SetModeRequest>,
@@ -399,6 +429,21 @@ impl CerememoryService for CerememoryGrpcService {
             .await
             .map_err(to_status)?;
         Ok(Response::new(proto::DecayForecastResponse {
+            json_payload: to_json(&resp)?,
+        }))
+    }
+
+    async fn review_queue(
+        &self,
+        request: Request<proto::ReviewQueueRequest>,
+    ) -> Result<Response<proto::ReviewQueueResponse>, Status> {
+        let req = from_json(&request.into_inner().json_payload)?;
+        let resp = self
+            .engine
+            .introspect_review_queue(req)
+            .await
+            .map_err(to_status)?;
+        Ok(Response::new(proto::ReviewQueueResponse {
             json_payload: to_json(&resp)?,
         }))
     }

@@ -26,6 +26,8 @@ service CerememoryService {
   rpc Consolidate(ConsolidateRequest) returns (ConsolidateResponse);
   rpc DreamTick(DreamTickRequest) returns (DreamTickResponse);
   rpc DecayTick(DecayTickRequest) returns (DecayTickResponse);
+  rpc ReviewTick(ReviewTickRequest) returns (ReviewTickResponse);
+  rpc RecordReview(RecordReviewRequest) returns (RecordReviewResponse);
   rpc SetMode(SetModeRequest) returns (Empty);
   rpc Forget(ForgetRequest) returns (ForgetResponse);
   rpc Export(ExportRequest) returns (stream ExportChunk);
@@ -35,6 +37,7 @@ service CerememoryService {
   rpc Stats(Empty) returns (StatsResponse);
   rpc IntrospectRecord(IntrospectRecordRequest) returns (RecordResponse);
   rpc DecayForecast(DecayForecastRequest) returns (DecayForecastResponse);
+  rpc ReviewQueue(ReviewQueueRequest) returns (ReviewQueueResponse);
   rpc Evolution(Empty) returns (EvolutionResponse);
 }
 
@@ -147,6 +150,22 @@ message DecayTickResponse {
   bytes json_payload = 1;
 }
 
+message ReviewTickRequest {
+  bytes json_payload = 1;
+}
+
+message ReviewTickResponse {
+  bytes json_payload = 1;
+}
+
+message RecordReviewRequest {
+  bytes json_payload = 1;
+}
+
+message RecordReviewResponse {
+  bytes json_payload = 1;
+}
+
 message SetModeRequest {
   bytes json_payload = 1;
 }
@@ -203,6 +222,14 @@ message DecayForecastRequest {
 }
 
 message DecayForecastResponse {
+  bytes json_payload = 1;
+}
+
+message ReviewQueueRequest {
+  bytes json_payload = 1;
+}
+
+message ReviewQueueResponse {
   bytes json_payload = 1;
 }
 

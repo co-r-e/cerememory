@@ -37,6 +37,8 @@ pub struct MemoryRecord {
     pub version: u32,
     #[serde(default)]
     pub meta: MetaMemory,
+    #[serde(default)]
+    pub review: ReviewState,
 }
 
 /// A verbatim preserved record in the raw journal.
@@ -115,6 +117,84 @@ pub enum StoreType {
     Procedural,
     Emotional,
     Working,
+}
+
+/// Lifecycle state for adaptive review and freshness scheduling.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewState {
+    #[serde(default = "default_version")]
+    pub schema_version: u32,
+    pub status: ReviewStatus,
+    pub importance: f64,
+    pub volatility: f64,
+    pub freshness: f64,
+    pub source_confidence: Option<f64>,
+    pub last_reviewed_at: Option<DateTime<Utc>>,
+    pub next_review_at: Option<DateTime<Utc>>,
+    pub review_count: u32,
+    pub stale_count: u32,
+    pub review_reason: Option<String>,
+}
+
+/// Operational state for a memory's freshness review lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewStatus {
+    #[default]
+    Unknown,
+    Current,
+    Due,
+    Stale,
+    Superseded,
+    NeedsEvidence,
+    Pinned,
+}
+
+/// Explicit outcome recorded after a human, client, or adapter reviews memory freshness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewOutcome {
+    Confirmed,
+    Updated,
+    Superseded,
+    Contradicted,
+    NeedsEvidence,
+    Pinned,
+    Unpinned,
+}
+
+impl Default for ReviewState {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            status: ReviewStatus::Unknown,
+            importance: 0.5,
+            volatility: 0.5,
+            freshness: 0.5,
+            source_confidence: None,
+            last_reviewed_at: None,
+            next_review_at: None,
+            review_count: 0,
+            stale_count: 0,
+            review_reason: None,
+        }
+    }
+}
+
+impl ReviewState {
+    pub fn validate(&self) -> Result<(), crate::error::CerememoryError> {
+        if self.schema_version == 0 {
+            return Err(crate::error::CerememoryError::Validation(
+                "ReviewState schema_version must be at least 1".to_string(),
+            ));
+        }
+        validate_unit_interval(self.importance, "ReviewState importance")?;
+        validate_unit_interval(self.volatility, "ReviewState volatility")?;
+        validate_unit_interval(self.freshness, "ReviewState freshness")?;
+        validate_optional_confidence(self.source_confidence, "ReviewState source_confidence")?;
+        Ok(())
+    }
 }
 
 /// Structured meta-memory attached to every preserved or curated memory.
@@ -208,6 +288,7 @@ pub enum MetaRelation {
     DerivedFrom,
     Supports,
     Contradicts,
+    SupersededBy,
     ChoseOver,
     Explains,
     #[default]
@@ -353,11 +434,16 @@ fn validate_optional_confidence(
     label: &str,
 ) -> Result<(), crate::error::CerememoryError> {
     if let Some(value) = value {
-        if !(0.0..=1.0).contains(&value) || value.is_nan() {
-            return Err(crate::error::CerememoryError::Validation(format!(
-                "{label} must be in [0.0, 1.0]"
-            )));
-        }
+        validate_unit_interval(value, label)?;
+    }
+    Ok(())
+}
+
+fn validate_unit_interval(value: f64, label: &str) -> Result<(), crate::error::CerememoryError> {
+    if !(0.0..=1.0).contains(&value) || value.is_nan() {
+        return Err(crate::error::CerememoryError::Validation(format!(
+            "{label} must be in [0.0, 1.0]"
+        )));
     }
     Ok(())
 }
@@ -569,6 +655,7 @@ impl MemoryRecord {
             associations: Vec::new(),
             metadata: serde_json::Value::Object(serde_json::Map::new()),
             meta: MetaMemory::unavailable("memory_record_constructor"),
+            review: ReviewState::default(),
             version: 1,
         }
     }
@@ -633,6 +720,7 @@ impl MemoryRecord {
             }
         }
         self.meta.validate()?;
+        self.review.validate()?;
         // Modality-specific size limits and embedding validation
         for block in &self.content.blocks {
             let limit = match block.modality {
@@ -778,6 +866,7 @@ impl RawJournalRecord {
             associations: Vec::new(),
             metadata: self.metadata.clone(),
             meta: self.meta.clone(),
+            review: ReviewState::default(),
             version: 1,
         };
         surrogate.validate()
@@ -847,6 +936,8 @@ mod tests {
         assert_eq!(record.fidelity.noise_level, 0.0);
         assert_eq!(record.access_count, 0);
         assert_eq!(record.version, 1);
+        assert_eq!(record.review.status, ReviewStatus::Unknown);
+        assert_eq!(record.review.schema_version, 1);
         assert!(record.validate().is_ok());
     }
 
@@ -929,6 +1020,21 @@ mod tests {
     }
 
     #[test]
+    fn memory_record_legacy_json_defaults_review() {
+        let record = MemoryRecord::new_text(StoreType::Semantic, "Legacy review JSON");
+        let mut json = serde_json::to_value(&record).unwrap();
+        json.as_object_mut().unwrap().remove("review");
+
+        let decoded: MemoryRecord = serde_json::from_value(json).unwrap();
+
+        assert_eq!(decoded.id, record.id);
+        assert_eq!(decoded.text_content(), Some("Legacy review JSON"));
+        assert_eq!(decoded.review.status, ReviewStatus::Unknown);
+        assert_eq!(decoded.review.schema_version, 1);
+        assert!(decoded.review.validate().is_ok());
+    }
+
+    #[test]
     fn memory_record_msgpack_roundtrip() {
         let record = MemoryRecord::new_text(StoreType::Working, "Active thought");
         let packed = rmp_serde::to_vec(&record).unwrap();
@@ -979,6 +1085,21 @@ mod tests {
         assert_eq!(decoded.version, 1);
         assert_eq!(decoded.meta.capture_status, MetaCaptureStatus::Legacy);
         assert!(decoded.meta.validate().is_ok());
+        assert_eq!(decoded.review.status, ReviewStatus::Unknown);
+        assert!(decoded.review.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_catches_bad_review_state() {
+        let mut record = MemoryRecord::new_text(StoreType::Semantic, "review bounds");
+        record.review.freshness = f64::NAN;
+
+        let err = record.validate().unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::CerememoryError::Validation(msg)
+                if msg.contains("ReviewState freshness")
+        ));
     }
 
     #[test]

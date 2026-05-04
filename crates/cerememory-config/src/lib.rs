@@ -12,7 +12,10 @@ use figment::{
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
-use cerememory_engine::EngineConfig;
+use cerememory_engine::{
+    EngineConfig, ReviewPolicy, ReviewPriorityWeights, ReviewRecallWeights, ReviewStoreProfile,
+    ReviewStrengthWeights,
+};
 
 /// Log level for tracing output.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +104,10 @@ pub struct ServerConfig {
 
     /// Dream processing configuration.
     pub dream: DreamConfig,
+
+    /// Adaptive review and freshness scheduling configuration.
+    #[serde(default)]
+    pub review: ReviewConfig,
 
     /// Rate limiting configuration.
     pub rate_limit: RateLimitConfig,
@@ -305,6 +312,67 @@ pub struct DreamConfig {
     pub background_interval_secs: u64,
 }
 
+/// Adaptive review and freshness scheduling settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewConfig {
+    pub min_interval_secs: i64,
+    pub max_interval_secs: i64,
+    pub stale_freshness_threshold: f64,
+    pub working: ReviewStoreConfig,
+    pub episodic: ReviewStoreConfig,
+    pub semantic: ReviewStoreConfig,
+    pub procedural: ReviewStoreConfig,
+    pub emotional: ReviewStoreConfig,
+    pub strength: ReviewStrengthConfig,
+    pub priority: ReviewPriorityConfig,
+    pub recall: ReviewRecallConfig,
+}
+
+/// Store-specific defaults for adaptive review.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewStoreConfig {
+    pub source_confidence: f64,
+    pub volatility: f64,
+    pub base_interval_secs: i64,
+}
+
+/// Weights used to compute review strength.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewStrengthConfig {
+    pub stability: f64,
+    pub fidelity: f64,
+    pub reinforcement: f64,
+    pub access: f64,
+    pub log_normalization_divisor: f64,
+}
+
+/// Weights used to prioritize the review queue.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewPriorityConfig {
+    pub importance: f64,
+    pub volatility: f64,
+    pub freshness_loss: f64,
+    pub access_recency: f64,
+    pub strength: f64,
+    pub due_status_bonus: f64,
+    pub stale_status_bonus: f64,
+}
+
+/// Recall-time relevance adjustments based on review state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewRecallConfig {
+    pub usage_prior: f64,
+    pub freshness_bonus: f64,
+    pub due_penalty: f64,
+    pub stale_penalty: f64,
+    pub superseded_penalty: f64,
+}
+
 /// Rate limiting settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -340,6 +408,7 @@ impl Default for ServerConfig {
             llm: LlmConfig::default(),
             decay: DecayConfig::default(),
             dream: DreamConfig::default(),
+            review: ReviewConfig::default(),
             rate_limit: RateLimitConfig::default(),
             log: LogConfig::default(),
         }
@@ -375,6 +444,163 @@ impl Default for DreamConfig {
     fn default() -> Self {
         Self {
             background_interval_secs: 86_400,
+        }
+    }
+}
+
+impl Default for ReviewConfig {
+    fn default() -> Self {
+        let policy = ReviewPolicy::default();
+        Self {
+            min_interval_secs: policy.min_interval_secs,
+            max_interval_secs: policy.max_interval_secs,
+            stale_freshness_threshold: policy.stale_freshness_threshold,
+            working: policy.working.into(),
+            episodic: policy.episodic.into(),
+            semantic: policy.semantic.into(),
+            procedural: policy.procedural.into(),
+            emotional: policy.emotional.into(),
+            strength: policy.strength.into(),
+            priority: policy.priority.into(),
+            recall: policy.recall.into(),
+        }
+    }
+}
+
+impl Default for ReviewStoreConfig {
+    fn default() -> Self {
+        ReviewStoreProfile::default().into()
+    }
+}
+
+impl Default for ReviewStrengthConfig {
+    fn default() -> Self {
+        ReviewStrengthWeights::default().into()
+    }
+}
+
+impl Default for ReviewPriorityConfig {
+    fn default() -> Self {
+        ReviewPriorityWeights::default().into()
+    }
+}
+
+impl Default for ReviewRecallConfig {
+    fn default() -> Self {
+        ReviewRecallWeights::default().into()
+    }
+}
+
+impl From<ReviewStoreProfile> for ReviewStoreConfig {
+    fn from(profile: ReviewStoreProfile) -> Self {
+        Self {
+            source_confidence: profile.source_confidence,
+            volatility: profile.volatility,
+            base_interval_secs: profile.base_interval_secs,
+        }
+    }
+}
+
+impl From<&ReviewStoreConfig> for ReviewStoreProfile {
+    fn from(config: &ReviewStoreConfig) -> Self {
+        Self {
+            source_confidence: config.source_confidence,
+            volatility: config.volatility,
+            base_interval_secs: config.base_interval_secs,
+        }
+    }
+}
+
+impl From<ReviewStrengthWeights> for ReviewStrengthConfig {
+    fn from(weights: ReviewStrengthWeights) -> Self {
+        Self {
+            stability: weights.stability,
+            fidelity: weights.fidelity,
+            reinforcement: weights.reinforcement,
+            access: weights.access,
+            log_normalization_divisor: weights.log_normalization_divisor,
+        }
+    }
+}
+
+impl From<&ReviewStrengthConfig> for ReviewStrengthWeights {
+    fn from(config: &ReviewStrengthConfig) -> Self {
+        Self {
+            stability: config.stability,
+            fidelity: config.fidelity,
+            reinforcement: config.reinforcement,
+            access: config.access,
+            log_normalization_divisor: config.log_normalization_divisor,
+        }
+    }
+}
+
+impl From<ReviewPriorityWeights> for ReviewPriorityConfig {
+    fn from(weights: ReviewPriorityWeights) -> Self {
+        Self {
+            importance: weights.importance,
+            volatility: weights.volatility,
+            freshness_loss: weights.freshness_loss,
+            access_recency: weights.access_recency,
+            strength: weights.strength,
+            due_status_bonus: weights.due_status_bonus,
+            stale_status_bonus: weights.stale_status_bonus,
+        }
+    }
+}
+
+impl From<&ReviewPriorityConfig> for ReviewPriorityWeights {
+    fn from(config: &ReviewPriorityConfig) -> Self {
+        Self {
+            importance: config.importance,
+            volatility: config.volatility,
+            freshness_loss: config.freshness_loss,
+            access_recency: config.access_recency,
+            strength: config.strength,
+            due_status_bonus: config.due_status_bonus,
+            stale_status_bonus: config.stale_status_bonus,
+        }
+    }
+}
+
+impl From<ReviewRecallWeights> for ReviewRecallConfig {
+    fn from(weights: ReviewRecallWeights) -> Self {
+        Self {
+            usage_prior: weights.usage_prior,
+            freshness_bonus: weights.freshness_bonus,
+            due_penalty: weights.due_penalty,
+            stale_penalty: weights.stale_penalty,
+            superseded_penalty: weights.superseded_penalty,
+        }
+    }
+}
+
+impl From<&ReviewRecallConfig> for ReviewRecallWeights {
+    fn from(config: &ReviewRecallConfig) -> Self {
+        Self {
+            usage_prior: config.usage_prior,
+            freshness_bonus: config.freshness_bonus,
+            due_penalty: config.due_penalty,
+            stale_penalty: config.stale_penalty,
+            superseded_penalty: config.superseded_penalty,
+        }
+    }
+}
+
+impl From<&ReviewConfig> for ReviewPolicy {
+    fn from(config: &ReviewConfig) -> Self {
+        Self {
+            min_interval_secs: config.min_interval_secs,
+            max_interval_secs: config.max_interval_secs,
+            stale_freshness_threshold: config.stale_freshness_threshold,
+            working: (&config.working).into(),
+            episodic: (&config.episodic).into(),
+            semantic: (&config.semantic).into(),
+            procedural: (&config.procedural).into(),
+            emotional: (&config.emotional).into(),
+            strength: (&config.strength).into(),
+            priority: (&config.priority).into(),
+            recall: (&config.recall).into(),
         }
     }
 }
@@ -599,6 +825,10 @@ impl ServerConfig {
             );
         }
 
+        ReviewPolicy::from(&self.review)
+            .validate()
+            .map_err(|error| error.to_string())?;
+
         if self.http.bind_address.is_empty() {
             return Err("http.bind_address must not be empty".to_string());
         }
@@ -629,6 +859,7 @@ impl ServerConfig {
             vector_index_path: Some(base.join("vectors.redb").to_string_lossy().into_owned()),
             background_decay_interval_secs: Some(self.decay.background_interval_secs),
             background_dream_interval_secs: Some(self.dream.background_interval_secs),
+            review_policy: ReviewPolicy::from(&self.review),
             store_encryption_passphrase: self.security.store_encryption_passphrase_raw.clone(),
             persist_search_indexes: self
                 .security
@@ -686,6 +917,7 @@ mod tests {
         assert!(config.http.cors_origins.is_empty());
         assert!(config.http.trusted_proxy_cidrs.is_empty());
         assert!(!config.http.metrics_enabled);
+        assert_eq!(config.review.semantic.base_interval_secs, 30 * 24 * 60 * 60);
     }
 
     #[test]
@@ -720,6 +952,26 @@ level = "debug"
         assert_eq!(config.log.level, LogLevel::Debug);
         // Non-overridden fields keep defaults
         assert_eq!(config.llm.provider, LlmProvider::None);
+    }
+
+    #[test]
+    fn load_partial_review_store_config_keeps_store_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("cerememory.toml");
+        let mut f = std::fs::File::create(&toml_path).unwrap();
+        writeln!(
+            f,
+            r#"
+[review.semantic]
+base_interval_secs = 42
+"#
+        )
+        .unwrap();
+
+        let config = ServerConfig::load(Some(toml_path.to_str().unwrap())).unwrap();
+        assert_eq!(config.review.semantic.base_interval_secs, 42);
+        assert_eq!(config.review.semantic.source_confidence, 0.75);
+        assert_eq!(config.review.semantic.volatility, 0.35);
     }
 
     #[test]
@@ -887,6 +1139,25 @@ port = 9999
     }
 
     #[test]
+    fn validate_rejects_invalid_review_policy() {
+        let mut config = ServerConfig::default();
+        config.review.stale_freshness_threshold = 1.5;
+
+        let err = config.validate().unwrap_err();
+        assert!(err.contains("review stale_freshness_threshold"));
+    }
+
+    #[test]
+    fn validate_rejects_oversized_review_interval() {
+        let mut config = ServerConfig::default();
+        config.review.semantic.base_interval_secs =
+            cerememory_engine::REVIEW_MAX_CONFIGURABLE_INTERVAL_SECS + 1;
+
+        let err = config.validate().unwrap_err();
+        assert!(err.contains("review semantic base_interval_secs"));
+    }
+
+    #[test]
     fn to_engine_config_maps_paths() {
         let config = ServerConfig {
             data_dir: "/my/data".to_string(),
@@ -905,6 +1176,19 @@ port = 9999
         assert_eq!(ec.background_decay_interval_secs, Some(1800));
         assert_eq!(ec.background_dream_interval_secs, Some(7200));
         assert_eq!(ec.audit_log_path.unwrap(), "/my/data/audit.jsonl");
+    }
+
+    #[test]
+    fn to_engine_config_maps_review_policy() {
+        let mut config = ServerConfig::default();
+        config.review.semantic.base_interval_secs = 42;
+        config.review.priority.freshness_loss = 0.90;
+        config.review.recall.stale_penalty = 0.40;
+
+        let ec = config.to_engine_config();
+        assert_eq!(ec.review_policy.semantic.base_interval_secs, 42);
+        assert_eq!(ec.review_policy.priority.freshness_loss, 0.90);
+        assert_eq!(ec.review_policy.recall.stale_penalty, 0.40);
     }
 
     #[test]

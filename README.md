@@ -284,6 +284,17 @@ background_interval_secs = 3600  # once per hour
 [dream]
 background_interval_secs = 86400  # once per day
 
+[review]
+# Adaptive review and freshness scheduling. Defaults preserve the built-in policy.
+min_interval_secs = 900
+max_interval_secs = 15552000
+stale_freshness_threshold = 0.35
+
+[review.semantic]
+base_interval_secs = 2592000
+source_confidence = 0.75
+volatility = 0.35
+
 [rate_limit]
 requests_per_second = 100
 burst = 50

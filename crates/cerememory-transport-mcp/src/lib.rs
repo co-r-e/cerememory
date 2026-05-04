@@ -197,6 +197,50 @@ struct DreamTickParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct ReviewTickParams {
+    /// Maximum due candidates to return (default: 10).
+    limit: Option<u32>,
+    /// Comma-separated store type filter. Omit to scan all curated stores.
+    stores: Option<String>,
+    /// If true, only preview due candidates without marking them due.
+    dry_run: Option<bool>,
+    /// Include pinned records in the due queue (default: false).
+    include_pinned: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ReviewQueueParams {
+    /// Maximum candidates to return (default: 10).
+    limit: Option<u32>,
+    /// Comma-separated store type filter. Omit to scan all curated stores.
+    stores: Option<String>,
+    /// Include pinned records in the queue (default: false).
+    include_pinned: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct RecordReviewParams {
+    /// UUID of the record whose freshness was reviewed.
+    record_id: String,
+    /// Review outcome: confirmed, updated, superseded, contradicted, needs_evidence, pinned, unpinned.
+    outcome: String,
+    /// Optional corrected text content when outcome is updated.
+    content: Option<String>,
+    /// Optional freshness value in [0.0, 1.0].
+    freshness: Option<f64>,
+    /// Optional importance value in [0.0, 1.0].
+    importance: Option<f64>,
+    /// Optional volatility value in [0.0, 1.0].
+    volatility: Option<f64>,
+    /// Optional source confidence value in [0.0, 1.0].
+    source_confidence: Option<f64>,
+    /// Optional human-readable review reason. Do not include secrets.
+    review_reason: Option<String>,
+    /// Optional UUID of a record that supersedes or contradicts this one.
+    superseded_by: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct InspectParams {
     /// UUID of the record to inspect
     record_id: String,
@@ -341,6 +385,18 @@ fn emotion_label(e: &EmotionVector) -> Option<String> {
         .map(|(label, _)| (*label).to_string())
 }
 
+fn review_status_label(status: ReviewStatus) -> &'static str {
+    match status {
+        ReviewStatus::Unknown => "unknown",
+        ReviewStatus::Current => "current",
+        ReviewStatus::Due => "due",
+        ReviewStatus::Stale => "stale",
+        ReviewStatus::Superseded => "superseded",
+        ReviewStatus::NeedsEvidence => "needs_evidence",
+        ReviewStatus::Pinned => "pinned",
+    }
+}
+
 // ─── Flattened recall response for LLM readability ──────────────────
 
 #[derive(Serialize)]
@@ -350,6 +406,9 @@ struct McpRecalledMemory {
     text: String,
     relevance_score: f64,
     fidelity: f64,
+    review_status: String,
+    freshness: f64,
+    next_review_at: Option<String>,
     created_at: String,
     emotion: Option<String>,
 }
@@ -873,6 +932,35 @@ fn parse_consolidation_strategy(
     }
 }
 
+fn parse_store_list(value: Option<String>) -> Result<Option<Vec<StoreType>>, McpError> {
+    value
+        .filter(|raw| !raw.trim().is_empty())
+        .map(|raw| {
+            raw.split(',')
+                .map(|store| parse_store_type(store.trim()))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()
+}
+
+fn parse_review_outcome(value: &str) -> Result<ReviewOutcome, McpError> {
+    match value.trim().to_lowercase().as_str() {
+        "confirmed" => Ok(ReviewOutcome::Confirmed),
+        "updated" => Ok(ReviewOutcome::Updated),
+        "superseded" => Ok(ReviewOutcome::Superseded),
+        "contradicted" => Ok(ReviewOutcome::Contradicted),
+        "needs_evidence" | "needs-evidence" => Ok(ReviewOutcome::NeedsEvidence),
+        "pinned" => Ok(ReviewOutcome::Pinned),
+        "unpinned" => Ok(ReviewOutcome::Unpinned),
+        other => Err(McpError::invalid_params(
+            format!(
+                "Invalid review outcome '{other}'. Use confirmed, updated, superseded, contradicted, needs_evidence, pinned, or unpinned."
+            ),
+            None,
+        )),
+    }
+}
+
 fn build_text_store_request(
     content: String,
     store: Option<StoreType>,
@@ -1092,6 +1180,39 @@ impl McpBackend {
             #[cfg(test)]
             Self::Local(engine) => engine.lifecycle_dream_tick(req).await,
             Self::Remote(client) => client.post_json("/v1/lifecycle/dream-tick", &req).await,
+        }
+    }
+
+    async fn lifecycle_review_tick(
+        &self,
+        req: ReviewTickRequest,
+    ) -> Result<ReviewTickResponse, CerememoryError> {
+        match self {
+            #[cfg(test)]
+            Self::Local(engine) => engine.lifecycle_review_tick(req).await,
+            Self::Remote(client) => client.post_json("/v1/lifecycle/review-tick", &req).await,
+        }
+    }
+
+    async fn lifecycle_record_review(
+        &self,
+        req: RecordReviewRequest,
+    ) -> Result<RecordReviewResponse, CerememoryError> {
+        match self {
+            #[cfg(test)]
+            Self::Local(engine) => engine.lifecycle_record_review(req).await,
+            Self::Remote(client) => client.post_json("/v1/lifecycle/record-review", &req).await,
+        }
+    }
+
+    async fn introspect_review_queue(
+        &self,
+        req: ReviewQueueRequest,
+    ) -> Result<ReviewQueueResponse, CerememoryError> {
+        match self {
+            #[cfg(test)]
+            Self::Local(engine) => engine.introspect_review_queue(req).await,
+            Self::Remote(client) => client.post_json("/v1/introspect/review-queue", &req).await,
         }
     }
 
@@ -1394,6 +1515,9 @@ impl CerememoryMcpServer {
                         .to_string(),
                     relevance_score: m.relevance_score,
                     fidelity: m.record.fidelity.score,
+                    review_status: review_status_label(m.record.review.status).to_string(),
+                    freshness: m.record.review.freshness,
+                    next_review_at: m.record.review.next_review_at.map(|ts| ts.to_rfc3339()),
                     created_at: m.record.created_at.to_rfc3339(),
                     emotion: emotion_label(&m.record.emotion),
                 })
@@ -1662,6 +1786,97 @@ impl CerememoryMcpServer {
         ok_json(&resp)
     }
 
+    #[tool(
+        description = "Run a freshness review tick: returns memories due for review and, unless dry_run=true, marks returned candidates as due. Performs no external I/O."
+    )]
+    async fn review_tick(
+        &self,
+        params: Parameters<ReviewTickParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let resp = self
+            .backend
+            .lifecycle_review_tick(ReviewTickRequest {
+                header: None,
+                stores: parse_store_list(p.stores)?,
+                now: None,
+                limit: p.limit.unwrap_or(10).clamp(1, 1000),
+                dry_run: p.dry_run.unwrap_or(false),
+                include_pinned: p.include_pinned.unwrap_or(false),
+            })
+            .await
+            .map_err(engine_err)?;
+        ok_json(&resp)
+    }
+
+    #[tool(
+        description = "Preview the freshness review queue without mutating memory state. Performs no external I/O."
+    )]
+    async fn review_queue(
+        &self,
+        params: Parameters<ReviewQueueParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let resp = self
+            .backend
+            .introspect_review_queue(ReviewQueueRequest {
+                header: None,
+                stores: parse_store_list(p.stores)?,
+                now: None,
+                limit: p.limit.unwrap_or(10).clamp(1, 1000),
+                include_pinned: p.include_pinned.unwrap_or(false),
+                statuses: None,
+            })
+            .await
+            .map_err(engine_err)?;
+        ok_json(&resp)
+    }
+
+    #[tool(
+        description = "Record an explicit freshness review outcome for a memory. Can confirm, update, supersede, mark contradicted, require evidence, pin, or unpin a record."
+    )]
+    async fn record_review(
+        &self,
+        params: Parameters<RecordReviewParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let record_id = parse_uuid(&p.record_id)?;
+        let updated_content = p.content.map(|content| MemoryContent {
+            blocks: vec![ContentBlock {
+                modality: Modality::Text,
+                format: "text/plain".to_string(),
+                data: content.into_bytes(),
+                embedding: None,
+            }],
+            summary: None,
+        });
+        let superseded_by = p
+            .superseded_by
+            .map(|value| parse_uuid(&value))
+            .transpose()?;
+
+        let resp = self
+            .backend
+            .lifecycle_record_review(RecordReviewRequest {
+                header: None,
+                record_id,
+                outcome: parse_review_outcome(&p.outcome)?,
+                reviewed_at: None,
+                freshness: p.freshness,
+                importance: p.importance,
+                volatility: p.volatility,
+                source_confidence: p.source_confidence,
+                review_reason: p.review_reason,
+                superseded_by,
+                updated_content,
+                updated_metadata: None,
+                updated_meta: None,
+            })
+            .await
+            .map_err(engine_err)?;
+        ok_json(&resp)
+    }
+
     #[tool(description = "Get system statistics: record counts, store sizes, decay state.")]
     async fn stats(&self) -> Result<CallToolResult, McpError> {
         let resp = self.backend.introspect_stats().await.map_err(engine_err)?;
@@ -1741,6 +1956,9 @@ impl ServerHandler for CerememoryMcpServer {
                  - batch_store_raw: Preserve multiple raw journal entries at once\n\
                  - recall: Search memories by query, or list recent memories (omit query)\n\
                  - recall_raw: Explicit forensic recall over preserved raw journal entries\n\
+                 - review_queue: Preview memories due for freshness review\n\
+                 - review_tick: Mark and return due review candidates without external I/O\n\
+                 - record_review: Record an explicit freshness review outcome\n\
                  - timeline: Browse memories by time period\n\
                  - associate: Find connected memories via spreading activation\n\
                  - inspect: View full details of a memory by UUID\n\
@@ -2138,6 +2356,9 @@ mod tests {
                 "inspect".to_string(),
                 "recall".to_string(),
                 "recall_raw".to_string(),
+                "record_review".to_string(),
+                "review_queue".to_string(),
+                "review_tick".to_string(),
                 "stats".to_string(),
                 "store".to_string(),
                 "store_raw".to_string(),
