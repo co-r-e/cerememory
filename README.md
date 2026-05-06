@@ -104,6 +104,9 @@ Once connected, the client can use the core memory tools plus raw/dream workflow
 | `inspect` | View full details of a memory by UUID |
 | `forget` | Permanently delete memories by UUID |
 | `dream_tick` | Summarize raw journal entries into episodic/semantic memory |
+| `review_tick` | Mark and return curated memories due for freshness review |
+| `record_review` | Persist an explicit freshness review outcome |
+| `review_queue` | Preview due freshness-review candidates without mutation |
 | `consolidate` | Migrate mature episodic memories to semantic store |
 | `export` | Export curated memories to a CMA archive file |
 | `stats` | View system statistics and store counts |
@@ -130,7 +133,7 @@ Cerememory's design draws directly from neuroscience. The human brain does not s
                         ┌─────────────────────────────────┐
                         │  Agent / Application Layer      │
                         │  (Claude Code, MCP clients,     │
-                        │   SDKs, local apps)             │
+                        │   custom clients, local apps)   │
                         └──────────────┬──────────────────┘
                                        │ CMP (Cerememory Protocol)
                         ┌──────────────┴──────────────────┐
@@ -223,10 +226,12 @@ Three transport bindings are available:
 | Transport | Protocol | Use Case |
 |-----------|----------|----------|
 | **MCP** (stdio) | Model Context Protocol | Claude Code, MCP-compatible LLM tools |
-| **HTTP/REST** | JSON over HTTP | SDKs, web apps, microservices |
+| **HTTP/REST** | JSON over HTTP | Custom clients, web apps, microservices |
 | **gRPC** | Protobuf over HTTP/2 | High-throughput, low-latency integrations |
 
-See the [CMP Specification](docs/cmp-spec-v1.pdf) for the complete protocol definition.
+See the [CMP Specification](docs/cmp-spec-v1.pdf) for the original v1 protocol
+snapshot. The current source tree is authoritative for newer raw journal,
+dream-tick, MCP proxy, recorder, and adaptive review/freshness operations.
 
 ---
 
@@ -349,6 +354,8 @@ See the [Architecture Decision Records](docs/adr/) for detailed rationale behind
 cerememory/
   crates/
     cerememory-core/              # Core types, traits, CMP protocol types
+    cerememory-store-common/      # Shared store helpers and migrations
+    cerememory-store-raw/         # Preserved raw journal store
     cerememory-store-episodic/    # Episodic store implementation
     cerememory-store-semantic/    # Semantic (graph) store implementation
     cerememory-store-procedural/  # Procedural store implementation
@@ -365,6 +372,7 @@ cerememory/
     cerememory-archive/           # CMA export/import
     cerememory-cli/               # CLI tool + `cerememory` binary
     cerememory-config/            # Configuration management
+    cerememory-recorder/          # Companion observed-event recorder
   adapters/
     adapter-claude/               # Optional experimental Anthropic Claude adapter
     adapter-openai/               # Optional experimental OpenAI adapter
@@ -396,7 +404,7 @@ cerememory/
 ## Documentation
 
 - [Whitepaper](docs/cerememory-whitepaper.pdf): Philosophy, neuroscience foundations, and system design
-- [CMP Specification v1.0](docs/cmp-spec-v1.pdf): Complete protocol definition
+- [CMP Specification v1.0](docs/cmp-spec-v1.pdf): Original protocol snapshot; see the current Rust protocol and transport code for newer operations
 - [MCP Agent Metadata](docs/mcp-agent-metadata.md): How MCP clients should pass MetaMemory without external LLM API keys
 - [Architecture Decision Records](docs/adr/): Technology stack decisions with full rationale
 - [Human-Plus Memory Phase 1](docs/human-plus-memory-phase1.md): Design for raw journal, dream tick, suppression, and forensic recall

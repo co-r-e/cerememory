@@ -2,7 +2,21 @@
 
 ## Status
 
-Proposed
+Accepted
+
+## Implementation Status
+
+Implemented in the Rust workspace. `MemoryRecord` carries `ReviewState`, legacy
+records decode through `serde(default)`, and the engine exposes explicit
+non-agentic operations through CLI, HTTP, gRPC, and MCP:
+
+- `lifecycle.review_tick`
+- `lifecycle.record_review`
+- `introspect.review_queue`
+
+The review layer remains a scheduler and evidence-tracking mechanism. It does
+not browse, call tools, contact external services, or rewrite facts without an
+explicit client or operator action.
 
 ## Context
 

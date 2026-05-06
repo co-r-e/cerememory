@@ -15,7 +15,7 @@ If you discover a security vulnerability, please report it responsibly:
 
 | Version | Supported |
 |---------|-----------|
-| 0.x     | Pre-alpha, best-effort security fixes |
+| 0.x     | Alpha, best-effort security fixes |
 
 ## Security Principles
 
@@ -30,4 +30,7 @@ Cerememory's security architecture is guided by these principles:
 - **Explicit deletion**: `lifecycle.forget` requires confirmation and removes records from the active stores and search indexes. This is not a substitute for cryptographic erasure of previously written disk blocks or external backups.
 - **Operational logging**: server operations emit tracing logs for lifecycle events and failures; the audit log is separate and records operation metadata, not memory contents.
 
-See the [CMP Specification](docs/cmp-spec-v1.pdf) Section 10 for detailed security requirements.
+See the [CMP Specification](docs/cmp-spec-v1.pdf) Section 10 for the original
+v1 security requirements snapshot. The current source tree and this
+`SECURITY.md` are authoritative for newer store encryption, audit logging,
+MCP proxy, recorder, and adaptive review behavior.

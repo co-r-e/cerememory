@@ -1,5 +1,13 @@
 # Human-Plus Memory Phase 1
 
+## Status
+
+Implemented. This document is the design record for the raw journal and
+dream-tick surface. The active code now includes `cerememory-store-raw`,
+`encode.store_raw`, `encode.batch_store_raw`, `recall.raw_query`,
+`lifecycle.dream_tick`, HTTP/MCP/gRPC/CLI exposure, encrypted raw-inclusive CMA
+export/import, and the separate `cerememory-recorder` companion.
+
 ## Goal
 
 Build a memory architecture that preserves the full externalized conversation history while still behaving like a dynamic, human-like memory system during normal recall.
@@ -34,7 +42,8 @@ The current engine already provides the core dynamics needed for the cognition p
 - consolidation from episodic to semantic
 - decay and evolution feedback loops
 
-These are already sufficient to support a human-like curated memory layer. What is missing is a separate preserved raw substrate.
+These were already sufficient to support a human-like curated memory layer. The
+separate preserved raw substrate described below has since been implemented.
 
 ## Architectural Decision
 
@@ -44,13 +53,13 @@ Rationale:
 
 - Adding `Raw` to `StoreType` would immediately contaminate default recall paths because current recall walks all stores by default.
 - Raw preservation and normal memory cognition serve different purposes and should be separated at the API and index level.
-- A sidecar layer can evolve independently without destabilizing the current engine and SDK surface.
+- A sidecar layer can evolve independently without destabilizing the current engine and client surface.
 
 ## Phase 1 Components
 
 ### 1. Raw Journal Store
 
-Add a new crate:
+Implemented crate:
 
 - `crates/cerememory-store-raw`
 
@@ -59,17 +68,17 @@ Responsibilities:
 - append-only persistence of raw preserved events
 - lookup by journal id
 - filtering by session id, turn id, topic id, speaker, visibility, secrecy level, and time range
-- optional full-text search over preserved text
+- full-text search over preserved text
 
-Recommended backend:
+Implemented backend:
 
 - `redb` for persistence symmetry with existing stores
 - append-first storage model
-- secondary in-memory or Tantivy-backed index can be added later
+- Tantivy-backed text indexing for raw recall
 
 ### 2. Raw Journal Record
 
-Add a new record type separate from `MemoryRecord`.
+Implemented as a record type separate from `MemoryRecord`.
 
 ```rust
 pub struct RawJournalRecord {
@@ -98,20 +107,20 @@ New enums:
 
 ### 3. Journal Ingest API
 
-Add new protocol operations instead of overloading `encode.store`.
+Implemented protocol operations instead of overloading `encode.store`.
 
-Recommended API additions:
+Implemented API additions:
 
 - `encode.store_raw`
 - `encode.batch_store_raw`
 
 Why:
 
-- current MCP `store` only accepts `content`, `store`, and `emotion`
+- curated `store` and raw preservation have different tool/API contracts
 - raw preservation needs session and visibility metadata
 - curated memory and preserved raw input should remain separate concepts
 
-Minimum request shape:
+Representative request shape:
 
 ```rust
 pub struct EncodeStoreRawRequest {
@@ -144,13 +153,13 @@ Capabilities:
 - filter by visibility and secrecy level
 - return reverse links to derived curated memories when present
 
-### 5. Dream Tick Stub
+### 5. Dream Tick
 
 Add a new lifecycle operation:
 
 - `lifecycle.dream_tick`
 
-Phase 1 behavior:
+Implemented Phase 1 behavior:
 
 - scan raw journal records not yet processed
 - group by session/topic/day
@@ -241,15 +250,17 @@ Phase 1 MCP changes:
 - add explicit raw-preservation tools
 - add a `dream_tick` tool for scheduled or manual invocation
 
-Recommended MCP additions:
+Implemented MCP additions:
 
 - `store_raw`
 - `batch_store_raw`
 - `recall_raw`
-- `session_raw`
 - `dream_tick`
 
-## Implementation Order
+## Historical Implementation Order
+
+These milestones are retained as implementation history; the Phase 1 acceptance
+criteria below are complete in the current codebase.
 
 ### Milestone 1
 
@@ -262,7 +273,7 @@ Recommended MCP additions:
 
 - add protocol types for raw ingest and raw recall
 - add engine methods for raw ingest / raw retrieval
-- add HTTP and MCP bindings for those methods
+- add HTTP, gRPC, CLI, and MCP bindings for those methods
 - add tests proving raw records do not leak into normal recall
 
 ### Milestone 3
@@ -282,9 +293,12 @@ Phase 1 is complete when:
 - `dream_tick` can produce episodic summary records from raw sessions
 - curated summary records retain raw backlinks
 
-## Open Questions For Phase 2
+## Phase 1 Resolutions and Remaining Phase 2 Questions
 
-- Should raw journal text use Tantivy or a dedicated append-log index?
-- Should suppression be per-user policy, per-session policy, or record-local metadata?
-- Should nightly dream run as a background task or as explicit scheduled lifecycle work?
-- Should semantic promotion from raw-derived episodic summaries be automatic or threshold-based?
+- Resolved: raw journal text uses Tantivy-backed text indexing.
+- Resolved: suppression starts with record-local visibility and secrecy fields,
+  plus explicit raw recall flags.
+- Resolved: dream processing supports both background scheduling and explicit
+  `lifecycle.dream_tick`.
+- Remaining: richer access-control policy, suppression learning, and semantic
+  promotion tuning belong to later design work.

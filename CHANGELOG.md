@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+#### Adaptive Review and Freshness
+- Added adaptive review and freshness scheduling with `ReviewState` on curated memory records
+- Added explicit `review_tick`, `record_review`, and `review_queue` operations across the engine, CLI, HTTP, gRPC, and MCP surfaces
+- Added configurable review policy defaults for store volatility, source confidence, review priority, strength scoring, and recall freshness adjustments
+- Added ADR-011 for the non-agentic review/freshness boundary
+
+### Changed
+
+#### CI and Documentation
+- Freed disk space in feature-matrix CI runners before heavy Rust feature checks
+- Updated contribution and architecture documentation to reflect the current Rust-first, source-distributed repository surface
+
+## [0.2.8] - 2026-04-30
+
+### Fixed
+
+#### MCP
+- Kept MCP stdio diagnostics and tracing output off stdout so JSON-RPC messages remain protocol-clean for MCP clients
+
+## [0.2.7] - 2026-04-28
+
+### Added
+
+#### Recorder Companion
+- Added the `cerememory-recorder` companion binary for preserving observed agent and tool events in the raw journal
+- Added Capture Event JSONL normalization, redaction, retry/spool handling, HTTP client support, diagnostics, and generated Codex hook helpers
+- Added recorder documentation covering ingest, doctor checks, spool behavior, safety defaults, and hook installation
+
+### Changed
+
+#### Raw Journal Operations
+- Kept automatic capture outside the core database: recorder submits explicit raw journal batches to `/v1/encode/raw/batch`, while memory curation remains the job of `dream_tick`
+
 ## [0.2.6] - 2026-04-28
 
 ### Added
@@ -263,7 +298,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [0.1.0]: https://github.com/co-r-e/cerememory/releases/tag/v0.1.0
 [0.2.0]: https://github.com/co-r-e/cerememory/releases/tag/v0.2.0
 [0.2.1]: https://github.com/co-r-e/cerememory/releases/tag/v0.2.1
-[0.2.5]: https://github.com/co-r-e/cerememory/releases/tag/v0.2.5
-[0.2.4]: https://github.com/co-r-e/cerememory/releases/tag/v0.2.4
-[0.2.3]: https://github.com/co-r-e/cerememory/releases/tag/v0.2.3
 [0.2.2]: https://github.com/co-r-e/cerememory/releases/tag/v0.2.2
+[0.2.3]: https://github.com/co-r-e/cerememory/releases/tag/v0.2.3
+[0.2.4]: https://github.com/co-r-e/cerememory/releases/tag/v0.2.4
+[0.2.5]: https://github.com/co-r-e/cerememory/releases/tag/v0.2.5
+[0.2.6]: https://github.com/co-r-e/cerememory/releases/tag/v0.2.6
+[0.2.7]: https://github.com/co-r-e/cerememory/releases/tag/v0.2.7
+[0.2.8]: https://github.com/co-r-e/cerememory/releases/tag/v0.2.8

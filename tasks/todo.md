@@ -1,4 +1,12 @@
-# Cerememory Phase 1 Implementation
+# Cerememory Historical Task Notes
+
+This file is historical context, not the current implementation checklist. For
+active contribution guidance, use `README.md`, `CONTRIBUTING.md`,
+`docs/release.md`, and the current Cargo workspace. The repository is now
+source-distributed; Docker/package publishing surfaces referenced in older notes
+were removed from the active release path.
+
+## Cerememory Phase 1 Implementation
 
 ## Phase 1a: Foundation
 - [x] Step 0: cerememory-core — CMP protocol types + async trait conversion (17 tests)
@@ -23,6 +31,10 @@
 - [x] `cargo clippy --workspace` — 0 warnings
 
 ## 2026-03-27 GHCR Package Access Investigation
+
+Historical note: any remaining `ghcr.io/co-r-e/cerememory` package should be
+treated as an obsolete artifact unless a future release plan explicitly restores
+container publishing.
 - [x] Confirm current `gh` auth identity and token scopes relevant to Packages
 - [x] Inspect release workflows / repository-side package permissions
 - [x] Probe GitHub Packages API for `ghcr.io/co-r-e/cerememory` access from CLI

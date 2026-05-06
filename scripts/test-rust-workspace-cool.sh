@@ -11,7 +11,6 @@ Usage:
 
 Examples:
   scripts/test-rust-workspace-cool.sh
-  scripts/test-rust-workspace-cool.sh --exclude cerememory-python --exclude cerememory-napi
   scripts/test-rust-workspace-cool.sh -- --nocapture
 
 Defaults:

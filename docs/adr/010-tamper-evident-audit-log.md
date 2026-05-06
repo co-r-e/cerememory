@@ -37,7 +37,7 @@ cerememory audit-verify
 The audit log records successful mutating or security-sensitive operations:
 
 - `encode.store`, `encode.batch`, `encode.update`
-- `encode.store_raw`, `encode.batch_raw`, direct raw journal append
+- `encode.store_raw`, `encode.batch_store_raw`, direct raw journal append
 - `recall.query` when `reconsolidate = true`
 - `lifecycle.dream_tick`, `lifecycle.consolidate`, `lifecycle.decay_tick`
 - `lifecycle.set_mode`, `lifecycle.forget`

@@ -1,5 +1,11 @@
 # Migration Guide: 0.2.0
 
+This is a historical migration guide for the 0.2.0 release. Some client
+surfaces mentioned here, including the Python and TypeScript SDK directories,
+were later removed from the active source-distributed repository. Keep this
+guide for understanding 0.2.0 compatibility changes; use the current README and
+Cargo workspace for live contribution and integration work.
+
 This release tightens security defaults, changes SDK retry behavior, and aligns the engine's persisted graph model with runtime behavior.
 
 ## Breaking Changes

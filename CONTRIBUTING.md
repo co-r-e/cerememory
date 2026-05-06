@@ -1,6 +1,14 @@
 # Contributing to Cerememory
 
-Thank you for your interest in Cerememory. This project aims to build an open standard for AI memory, and community contributions are essential to that mission.
+Thank you for your interest in Cerememory. This project aims to build an open
+standard for AI memory, and community contributions are essential to that
+mission.
+
+Cerememory is currently a Rust-first, source-distributed project. The standard
+operating path is a local `cerememory serve` process plus MCP clients that proxy
+to it with `cerememory mcp --server-url ...`. Python/TypeScript SDKs, native
+bindings, Docker images, and package-publishing workflows are not part of the
+active repository surface.
 
 ## How to Contribute
 
@@ -8,30 +16,39 @@ Thank you for your interest in Cerememory. This project aims to build an open st
 
 - Use GitHub Issues for bug reports, feature requests, and questions
 - Search existing issues before creating a new one
-- For bug reports, include: Rust version, OS, steps to reproduce, expected behavior, actual behavior
-- For feature requests, explain the use case and how it relates to the architecture
+- For bug reports, include: Rust version, OS, command run, configuration,
+  steps to reproduce, expected behavior, actual behavior, and any sanitized logs
+- For feature requests, explain the use case and how it fits Cerememory's
+  local-first, non-agentic memory-database boundary
+- Never include API keys, credentials, private journal content, or unredacted
+  user data in issue bodies or logs
 
 ### Pull Requests
 
 1. Fork the repository
 2. Create a feature branch from `main` (`git checkout -b feature/your-feature`)
 3. Make your changes
-4. Run the relevant low-CPU targeted test command while iterating, then run the full workspace sweep before opening a PR
-5. Ensure code is formatted (`cargo fmt --all`)
-6. Ensure clippy passes (`cargo clippy --workspace -- -D warnings`)
-7. Write or update tests for your changes
+4. Add or update tests for the changed behavior
+5. Run the relevant low-CPU targeted test command while iterating
+6. Run formatting and lint checks for the touched surface
+7. Run the full low-load workspace sweep before opening a PR when the change
+   affects shared Rust types, storage, transports, CLI behavior, security, or
+   release behavior
 8. Submit a pull request against `main`
+
+For release, security, dependency, or cross-workspace changes, also run the
+release gate described in [docs/release.md](docs/release.md).
 
 ### Commit Messages
 
 Use conventional commits:
 
-```
-feat(store-episodic): add temporal range query support
-fix(decay): correct fidelity score underflow at very low values
-docs(cmp): clarify reconsolidation behavior in recall.query
-test(association): add spreading activation depth-3 test
-refactor(core): extract MemoryRecord validation into trait
+```text
+feat(store-raw): add raw journal retention policy
+fix(mcp): reject unsafe export output path
+docs(recorder): clarify spool retry behavior
+test(review): cover superseded review queue filtering
+refactor(engine): isolate review-state scheduling helpers
 ```
 
 Prefixes: `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `ci`, `chore`
@@ -40,144 +57,258 @@ Prefixes: `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `ci`, `chore`
 
 ### Rust Core Engine
 
-The core engine is where the most technically demanding work happens. If you are comfortable with Rust, these areas need attention:
+The core engine is where the most technically demanding work happens. If you
+are comfortable with Rust, these areas need attention:
 
-- Store implementations (episodic, semantic, procedural, emotional, working)
-- Decay engine optimization
-- Spreading activation algorithm
-- Cross-store index coordination
-- Transport bindings (HTTP via axum, gRPC via tonic)
-- Archive format (CMA) import/export
+- Store implementations: raw journal, episodic, semantic, procedural,
+  emotional, and working memory
+- Decay, reconsolidation, review/freshness scheduling, and dream-tick lifecycle
+- Spreading activation and cross-store association behavior
+- Cross-store index coordination across redb, Tantivy, and vector state
+- Security and durability: store encryption, audit log verification, archive
+  import/export, and safe failure handling
+- Transport bindings: HTTP via axum, gRPC via tonic, and MCP via rmcp
+- CLI behavior for stateful operations, migration, audit, review, and archive
+  workflows
 
-### LLM Adapters
+### MCP and Recorder Workflows
 
-Adapters translate between Cerememory's internal representation and LLM-specific formats. You can write adapters in Rust directly or use the Python/TypeScript SDKs:
+MCP is a proxy to a shared HTTP server. Do not reintroduce an embedded-store MCP
+mode that opens the same data directory from multiple processes.
 
-- Claude (Anthropic)
-- GPT (OpenAI)
-- Gemini (Google)
-- Llama (Meta)
-- Mistral
-- Any other LLM you use
+Useful contributions include:
 
-### Python and TypeScript SDKs
+- Improving explicit MCP tools such as `store`, `store_raw`, `batch_store_raw`,
+  `recall`, `recall_raw`, `dream_tick`, `review_tick`, `record_review`,
+  `review_queue`, `forget`, `inspect`, `stats`, and `export`
+- Improving upstream HTTP error handling, timeout behavior, and safe auth
+  handling for `cerememory mcp --server-url ...`
+- Hardening `cerememory-recorder` capture normalization, redaction, spooling,
+  retry behavior, diagnostics, and generated Codex hook helpers
+- Keeping the recorder thin: it should normalize observed events and send raw
+  journal batches to `/v1/encode/raw/batch`; planning, execution, and memory
+  curation remain outside the recorder and core database
 
-The HTTP SDKs make Cerememory accessible to the broader AI ecosystem from Python and TypeScript applications. Native bindings live separately under `bindings/python-native` (PyO3) and `bindings/typescript-native` (napi-rs).
+### Optional LLM Adapters
 
-### Neuroscience Review
+The default binary does not include external LLM providers and should continue
+to work with `[llm].provider = "none"` and no OpenAI, Anthropic, or Gemini API
+key.
 
-If you have expertise in cognitive neuroscience or memory research, we especially value:
+Provider integrations live as optional Rust adapters:
 
-- Review of the decay mathematical model (ADR-005)
-- Review of the spreading activation algorithm (ADR-004)
-- Suggestions for more accurate modeling of reconsolidation dynamics
-- Literature references for cross-modal association patterns
-- Validation of the multi-store architecture against current neuroscience consensus
+- `adapters/adapter-openai`
+- `adapters/adapter-claude`
+- `adapters/adapter-gemini`
+
+Build provider support explicitly, for example:
+
+```bash
+cargo build -p cerememory-cli --release --features llm-openai
+```
+
+External LLM E2E tests are opt-in and require intentionally configured provider
+secrets. They are not a release gate for the standard no-external-API path.
+
+### Neuroscience and Memory-Model Review
+
+If you have expertise in cognitive neuroscience, memory research, or learning
+systems, we especially value:
+
+- Review of the decay mathematical model
+- Review of spreading activation and association traversal behavior
+- Review of dream-tick summarization and raw-to-curated memory boundaries
+- Review of adaptive freshness scheduling in
+  [ADR-011](docs/adr/011-adaptive-review-and-freshness.md)
+- Suggestions for better modeling of reconsolidation, volatility, freshness,
+  and evidence-backed memory maintenance
+- Literature references for cross-modal association and memory consolidation
 
 ### Documentation and Translation
 
 - Improve documentation clarity
-- Add examples and tutorials
+- Add examples, operational notes, and troubleshooting guidance
+- Keep repository docs aligned with the source-only distribution model
 - Translate documentation (Japanese, Chinese, Korean, Spanish, etc.)
+
+The landing page and documentation site live in a separate repository:
+`~/Projects/dev_cerememory/cerememory-docs`.
 
 ## Development Setup
 
 ### Prerequisites
 
-- Rust 1.95 or later (install via [rustup](https://rustup.rs/))
-- Cargo (included with Rust)
-- Python 3.9 or later (for Python SDK work)
-- Node.js 18 or later (for TypeScript SDK work)
+- Rust 1.95.0 via [rustup](https://rustup.rs/). The workspace is pinned by
+  [rust-toolchain.toml](rust-toolchain.toml).
+- Cargo, rustfmt, and clippy. The toolchain file installs rustfmt and clippy.
+- `protoc` for gRPC protobuf generation.
+- For release checks: `cargo-audit`, `cargo-deny`, and `cargo-outdated`.
 
 ### Build
 
 ```bash
 git clone https://github.com/co-r-e/cerememory.git
 cd cerememory
-cargo build --workspace
+cargo build -p cerememory-cli --release
 ```
 
+Optional recorder companion:
+
+```bash
+cargo build -p cerememory-recorder --release
+```
+
+Optional provider adapter builds:
+
+```bash
+cargo build -p cerememory-cli --release --features llm-openai
+cargo build -p cerememory-cli --release --features llm-claude
+cargo build -p cerememory-cli --release --features llm-gemini
+```
+
+### Run the Standard Local Path
+
+Run exactly one long-lived server for a data directory:
+
+```bash
+target/release/cerememory serve --data-dir ~/.cerememory/data
+```
+
+Point MCP clients at that server:
+
+```toml
+[mcp_servers.cerememory]
+command = "/absolute/path/to/target/release/cerememory"
+args = ["mcp", "--server-url", "http://127.0.0.1:8420"]
+```
+
+If the server requires auth, pass the upstream key through
+`CEREMEMORY_SERVER_API_KEY` in the MCP client environment instead of placing
+secrets on the command line.
+
 ### Test
+
+Use the low-load helpers during local development:
 
 ```bash
 # Routine development: prefer a targeted suite
 scripts/test-rust-cool.sh -p cerememory-engine --lib
 scripts/test-rust-cool.sh -p cerememory-integration-tests --test phase3
+scripts/test-rust-cool.sh -p cerememory-recorder --test http
 
-# Before opening a PR: run the full workspace sweep
+# Before opening a broad PR: run the full workspace sweep
 scripts/test-rust-workspace-cool.sh
 ```
 
-The Rust helper scripts intentionally default to a single Cargo build job and single-threaded test execution to keep local runs CPU-friendly.
+The Rust helper scripts default to a single Cargo build job and single-threaded
+test execution:
+
+- `CARGO_BUILD_JOBS=1`
+- `RUST_TEST_THREADS=1`
+- `RAYON_NUM_THREADS=1`
+
+This is intentional. It keeps local test runs CPU-friendly even when they take
+longer.
 
 ### Format and Lint
 
 ```bash
-cargo fmt --all
-cargo clippy --workspace -- -D warnings
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-### Python SDK Development
+For provider-specific changes, also check the relevant feature set:
 
 ```bash
-cd bindings/python
-python -m pip install -e '.[dev]'
-python -m pytest -v
-python -m ruff check .
-python -m mypy src
+cargo check -p cerememory-cli --no-default-features --features llm-openai --locked
+cargo check -p cerememory-cli --no-default-features --features llm-claude --locked
+cargo check -p cerememory-cli --no-default-features --features llm-gemini --locked
+cargo clippy -p cerememory-cli --all-targets --all-features --locked -- -D warnings
 ```
 
-### TypeScript SDK Development
+### Release Gate
+
+Release candidates and high-risk infrastructure changes should pass:
 
 ```bash
-cd bindings/typescript
-npm ci
-npm run typecheck
-npm test
+scripts/release-check.sh
 ```
 
-TypeScript tests are configured to run with a single worker by default to reduce local machine load.
+The script requires `rustc 1.95.0`, `protoc`, `cargo-audit`, `cargo-deny`, and
+`cargo-outdated`. It checks formatting, CLI feature combinations, clippy,
+workspace tests, benchmark compilation, advisories, dependency policy, root
+dependency freshness, and whitespace errors.
 
 ## Architecture Overview
 
 Before contributing, please read:
 
-1. [Whitepaper](docs/cerememory-whitepaper.pdf): Understand the philosophy and neuroscience foundations
-2. [CMP Specification](docs/cmp-spec-v1.pdf): Understand the protocol
-3. [ADRs](docs/adr/): Understand why specific technology choices were made
+1. [Whitepaper](docs/cerememory-whitepaper.pdf): Understand the philosophy and
+   neuroscience foundations
+2. [CMP Specification](docs/cmp-spec-v1.pdf): Understand the original v1
+   protocol snapshot; check current Rust protocol and transport code for newer
+   operations
+3. [MCP Agent Metadata](docs/mcp-agent-metadata.md): Understand caller-supplied
+   MetaMemory in no-external-API MCP workflows
+4. [Recorder Companion](docs/recorder.md): Understand Capture Event JSONL,
+   redaction, spooling, and hook helper behavior
+5. [ADRs](docs/adr/): Understand why specific technology choices were made
 
-The crate structure follows the architecture closely:
+The active workspace structure is:
 
-- `cerememory-core`: Shared types, traits, and CMP protocol definitions
-- `cerememory-store-*`: Individual store implementations
-- `cerememory-decay`: The decay engine (background fidelity/noise processing)
+- `cerememory-core`: Shared types, traits, auth helpers, media types, and CMP
+  protocol definitions
+- `cerememory-config`: TOML and environment configuration
+- `cerememory-store-raw`: Preserved raw journal storage and raw recall support
+- `cerememory-store-*`: Curated episodic, semantic, procedural, emotional, and
+  working store implementations
+- `cerememory-decay`: Fidelity decay and noise processing
 - `cerememory-association`: Spreading activation engine
-- `cerememory-index`: The hippocampal coordinator that binds cross-store references
-- `cerememory-engine`: The orchestrator that assembles everything
+- `cerememory-evolution`: Self-tuning memory dynamics
+- `cerememory-index`: Cross-store text, vector, and structured indexing
+- `cerememory-engine`: Orchestrator for encode, recall, lifecycle, archive,
+  review, dream, and introspection operations
+- `cerememory-transport-http`: HTTP/REST binding
+- `cerememory-transport-grpc`: gRPC binding
+- `cerememory-transport-mcp`: MCP stdio proxy binding
+- `cerememory-archive`: CMA JSON Lines archive export/import and encryption
+- `cerememory-cli`: `cerememory` binary
+- `cerememory-recorder`: Companion binary for observed-event capture into the
+  raw journal
+- `adapters/adapter-*`: Optional experimental Rust LLM adapters
+- `tests/integration`: Cross-crate integration tests
 
 ## Code Style
 
 - Follow standard Rust conventions and idioms
-- Use `rustfmt` defaults (no custom configuration)
-- Document all public APIs with doc comments
-- Write unit tests for new functionality
+- Use rustfmt defaults
+- Document public APIs with doc comments
+- Write unit or integration tests for new behavior
 - Prefer explicit error types over `unwrap()` / `expect()` in library code
 - Use `thiserror` for error type definitions
-- Use `tracing` for logging (not `println!` or `log`)
+- Use `tracing` for logging, not `println!` or `log`
+- Do not log secrets, bearer tokens, raw private content, or unredacted Capture
+  Event payloads
+- Validate external input at transport and CLI boundaries
+- Keep user-facing errors sanitized while preserving useful server-side
+  diagnostics
+- Preserve backward compatibility for serialized records with `serde(default)`
+  when adding optional fields
 
 ## Communication
 
 - GitHub Issues: Bug reports, feature requests, technical discussions
-- GitHub Discussions: General questions, ideas, show-and-tell
 - Pull Requests: Code contributions
 
 ## License
 
-By contributing to Cerememory, you agree that your contributions will be licensed under the MIT License.
+By contributing to Cerememory, you agree that your contributions will be
+licensed under the MIT License.
 
 ## Code of Conduct
 
-Be respectful, constructive, and welcoming. We are building infrastructure for human memory; let us treat each other with the care that mission deserves.
+Be respectful, constructive, and welcoming. We are building infrastructure for
+human memory; let us treat each other with the care that mission deserves.
 
 ---
 
