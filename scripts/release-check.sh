@@ -64,5 +64,5 @@ cargo test --workspace --locked
 cargo bench --workspace --no-run --locked
 cargo audit
 cargo deny check advisories licenses sources bans
-cargo outdated --workspace --root-deps-only
+cargo outdated --workspace --root-deps-only --exit-code 1
 git diff --check

@@ -160,12 +160,15 @@ pub fn router_with_config(engine: Arc<CerememoryEngine>, config: HttpMiddlewareC
             .iter()
             .filter_map(|o| o.parse().ok())
             .collect();
+        let wildcard_origin = origins
+            .iter()
+            .any(|origin: &axum::http::HeaderValue| origin.as_bytes() == b"*");
         if origins.is_empty() {
             None
-        } else if origins
-            .iter()
-            .any(|origin: &axum::http::HeaderValue| origin.as_bytes() == b"*")
-        {
+        } else if wildcard_origin && !config.auth_enabled {
+            tracing::warn!("Disabling wildcard CORS because HTTP authentication is inactive");
+            None
+        } else if wildcard_origin {
             // Use mirror-origin instead of literal "*" so that
             // credentialed (Authorization header) requests work in
             // browsers. AllowOrigin::any() sends "Access-Control-Allow-Origin: *"
@@ -1300,6 +1303,32 @@ mod tests {
             .oneshot(
                 axum::http::Request::builder()
                     .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!resp.headers().contains_key("access-control-allow-origin"));
+    }
+
+    #[tokio::test]
+    async fn wildcard_cors_is_disabled_when_auth_is_inactive() {
+        let engine = Arc::new(CerememoryEngine::in_memory().unwrap());
+        let app = router_with_config(
+            engine,
+            HttpMiddlewareConfig {
+                auth_enabled: false,
+                cors_origins: vec!["*".to_string()],
+                ..Default::default()
+            },
+        );
+
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/health")
+                    .header("Origin", "https://example.invalid")
                     .body(Body::empty())
                     .unwrap(),
             )

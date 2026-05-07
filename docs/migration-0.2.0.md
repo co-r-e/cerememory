@@ -23,7 +23,17 @@ Current behavior:
 Action:
 
 - Set `http.cors_origins` explicitly if you have a browser client.
-- Use `["*"]` only if you intentionally want broad browser access.
+- Use `["*"]` only with `auth.enabled = true`; wildcard CORS is rejected when
+  auth is disabled.
+
+### Plaintext HTTP is loopback-only
+
+Current rule:
+
+- The built-in HTTP listener refuses non-loopback bind addresses because it does
+  not terminate TLS itself.
+- For network access, bind HTTP to loopback behind a TLS reverse proxy or use
+  the gRPC TLS listener.
 
 ### `/metrics` is opt-in and protected
 

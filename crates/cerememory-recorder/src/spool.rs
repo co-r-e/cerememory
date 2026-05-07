@@ -131,6 +131,7 @@ impl Spool {
 }
 
 fn read_spool_file(path: &Path) -> Result<Vec<EncodeStoreRawRequest>, RecorderError> {
+    ensure_regular_spool_file(path)?;
     let file = File::open(path).map_err(|source| RecorderError::Spool {
         path: path.to_path_buf(),
         source,
@@ -148,6 +149,26 @@ fn read_spool_file(path: &Path) -> Result<Vec<EncodeStoreRawRequest>, RecorderEr
         records.push(serde_json::from_str::<EncodeStoreRawRequest>(&line)?);
     }
     Ok(records)
+}
+
+fn ensure_regular_spool_file(path: &Path) -> Result<(), RecorderError> {
+    let metadata = fs::symlink_metadata(path).map_err(|source| RecorderError::Spool {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(RecorderError::Config(format!(
+            "spool file {} must not be a symlink",
+            path.display()
+        )));
+    }
+    if !metadata.is_file() {
+        return Err(RecorderError::Config(format!(
+            "spool path {} must be a regular file",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn rewrite_spool_file(path: &Path, records: &[EncodeStoreRawRequest]) -> Result<(), RecorderError> {
@@ -354,5 +375,21 @@ mod tests {
         assert!(is_spool_batch_file(Path::new("batch-123.jsonl")));
         assert!(!is_spool_batch_file(Path::new("notes.jsonl")));
         assert!(!is_spool_batch_file(Path::new("batch-123.jsonl.tmp")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_spool_batch_files_before_reading() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        make_private_dir_for_test(temp.path()).unwrap();
+        let target = temp.path().join("outside.jsonl");
+        fs::write(&target, "{\"session_id\":\"sess\"}\n").unwrap();
+        let link = temp.path().join("batch-evil.jsonl");
+        symlink(&target, &link).unwrap();
+
+        let err = read_spool_file(&link).unwrap_err();
+        assert!(err.to_string().contains("must not be a symlink"));
     }
 }

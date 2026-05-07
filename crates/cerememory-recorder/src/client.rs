@@ -83,6 +83,7 @@ impl RecorderClient {
             .default_headers(headers)
             .connect_timeout(Duration::from_secs(5))
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| RecorderError::HttpClient(err.to_string()))?;
 
@@ -151,7 +152,7 @@ impl RecorderClient {
     }
 }
 
-fn validate_server_url(parsed: &reqwest::Url, uses_api_key: bool) -> Result<(), RecorderError> {
+fn validate_server_url(parsed: &reqwest::Url, _uses_api_key: bool) -> Result<(), RecorderError> {
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(RecorderError::Config(
             "--server-url must use http or https".to_string(),
@@ -172,10 +173,10 @@ fn validate_server_url(parsed: &reqwest::Url, uses_api_key: bool) -> Result<(), 
             "--server-url must not include query parameters or fragments".to_string(),
         ));
     }
-    if uses_api_key && parsed.scheme() == "http" && !server_host_is_loopback(parsed) {
+    if parsed.scheme() == "http" && !server_host_is_loopback(parsed) {
         let host = parsed.host_str().unwrap_or("(missing host)");
         return Err(RecorderError::Config(format!(
-            "refusing to send CEREMEMORY_SERVER_API_KEY over insecure HTTP to non-loopback host '{host}'; use https:// for remote servers or http://localhost, http://127.0.0.1, or http://[::1] for local-only HTTP"
+            "refusing to send recorder traffic over insecure HTTP to non-loopback host '{host}'; use https:// for remote servers or http://localhost, http://127.0.0.1, or http://[::1] for local-only HTTP"
         )));
     }
     Ok(())
@@ -255,13 +256,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_api_key_on_non_loopback_http() {
-        let err = RecorderClient::with_timeout(
-            "http://example.com:8420",
-            Some("secret"),
-            Duration::from_secs(1),
-        )
-        .unwrap_err();
+    fn rejects_non_loopback_http() {
+        let err =
+            RecorderClient::with_timeout("http://example.com:8420", None, Duration::from_secs(1))
+                .unwrap_err();
         assert!(err.to_string().contains("non-loopback"));
 
         RecorderClient::with_timeout(

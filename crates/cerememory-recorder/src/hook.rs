@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::RecorderError;
+use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub struct HookInstallResult {
@@ -22,7 +23,14 @@ pub fn install_codex_hook(
 
     preflight_install_paths(&[script_path.as_path(), example_path.as_path()], force)?;
 
-    write_new_file(&script_path, &codex_hook_script(server_url)?, force)?;
+    let recorder_bin = std::env::current_exe()
+        .ok()
+        .filter(|path| path.is_absolute());
+    write_new_file(
+        &script_path,
+        &codex_hook_script(server_url, recorder_bin.as_deref())?,
+        force,
+    )?;
     write_new_file(&example_path, &codex_hook_example(&script_path)?, force)?;
 
     #[cfg(unix)]
@@ -75,8 +83,30 @@ fn write_new_file(path: &Path, content: &str, force: bool) -> Result<(), Recorde
         return Ok(());
     }
 
-    fs::write(path, content).map_err(|source| RecorderError::File {
-        operation: "write file",
+    if path_is_symlink(path)? {
+        return Err(RecorderError::Config(format!(
+            "{} is a symlink; refusing to overwrite hook files through symlinks",
+            path.display()
+        )));
+    }
+
+    let temp_path = path.with_extension(format!("tmp-{}", Uuid::now_v7()));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()
+        })
+        .map_err(|source| RecorderError::File {
+            operation: "write file",
+            path: temp_path.clone(),
+            source,
+        })?;
+    fs::rename(&temp_path, path).map_err(|source| RecorderError::File {
+        operation: "replace file",
         path: path.to_path_buf(),
         source,
     })
@@ -94,17 +124,22 @@ fn path_is_symlink(path: &Path) -> Result<bool, RecorderError> {
     }
 }
 
-fn codex_hook_script(server_url: &str) -> Result<String, RecorderError> {
+fn codex_hook_script(
+    server_url: &str,
+    recorder_bin: Option<&Path>,
+) -> Result<String, RecorderError> {
     let server_url_json = serde_json::to_string(server_url)?;
+    let recorder_bin_json =
+        serde_json::to_string(&recorder_bin.map(|path| path.to_string_lossy().into_owned()))?;
     Ok(format!(
         r#"#!/usr/bin/env python3
 import json
 import os
-import shutil
 import subprocess
 import sys
 
 SERVER_URL = {server_url_json}
+RECORDER_BIN = {recorder_bin_json}
 ALLOWED_EVENT_TYPES = {{
     "user_message",
     "assistant_message",
@@ -212,9 +247,19 @@ def main() -> int:
     if timestamp is not None:
         event["timestamp"] = str(timestamp)
 
-    binary = os.environ.get("CEREMEMORY_RECORDER_BIN") or shutil.which("cerememory-recorder")
+    override_bin = os.environ.get("CEREMEMORY_RECORDER_BIN")
+    if override_bin:
+        if not os.path.isabs(override_bin):
+            print("cerememory-recorder hook skipped: CEREMEMORY_RECORDER_BIN must be an absolute path", file=sys.stderr)
+            return 0
+        binary = override_bin
+    else:
+        binary = RECORDER_BIN
     if not binary:
-        print("cerememory-recorder hook skipped: binary not found", file=sys.stderr)
+        print("cerememory-recorder hook skipped: trusted absolute binary path not configured", file=sys.stderr)
+        return 0
+    if not os.path.isabs(binary):
+        print("cerememory-recorder hook skipped: recorder binary path is not absolute", file=sys.stderr)
         return 0
 
     try:
@@ -299,10 +344,16 @@ mod tests {
 
     #[test]
     fn codex_hook_script_extracts_structured_tool_payloads_best_effort() {
-        let script = codex_hook_script("http://127.0.0.1:8420").unwrap();
+        let script = codex_hook_script(
+            "http://127.0.0.1:8420",
+            Some(Path::new("/usr/local/bin/cerememory-recorder")),
+        )
+        .unwrap();
         assert!(script.contains("CONTENT_KEYS"));
         assert!(script.contains("METADATA_KEYS"));
         assert!(script.contains("tool_call_id"));
         assert!(script.contains("timeout=15"));
+        assert!(script.contains("RECORDER_BIN"));
+        assert!(script.contains("CEREMEMORY_RECORDER_BIN must be an absolute path"));
     }
 }

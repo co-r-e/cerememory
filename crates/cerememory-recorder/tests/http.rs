@@ -94,6 +94,39 @@ async fn client_sends_authorized_raw_batch() {
 }
 
 #[tokio::test]
+async fn client_does_not_follow_redirects_with_raw_payloads() {
+    let redirect_target = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/redirected"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(batch_response("sess-redirect")))
+        .expect(0)
+        .mount(&redirect_target)
+        .await;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/encode/raw/batch"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("Location", format!("{}/redirected", redirect_target.uri())),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = RecorderClient::with_timeout(&server.uri(), None, Duration::from_secs(5)).unwrap();
+    let err = client
+        .send_raw_batch(&EncodeBatchStoreRawRequest {
+            header: None,
+            records: vec![record("sess-redirect", "do not replay")],
+        })
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.status, Some(307));
+}
+
+#[tokio::test]
 async fn client_trims_authorization_secret() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

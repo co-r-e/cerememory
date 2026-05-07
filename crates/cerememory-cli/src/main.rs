@@ -598,17 +598,38 @@ fn bind_address_is_loopback(bind_address: &str) -> bool {
 }
 
 fn ensure_http_api_bind_auth_safe(config: &ServerConfig) -> Result<()> {
-    if config.auth.enabled || bind_address_is_loopback(&config.http.bind_address) {
-        return Ok(());
+    let bind_is_loopback = bind_address_is_loopback(&config.http.bind_address);
+    let wildcard_cors = config.http.cors_origins.iter().any(|origin| origin == "*");
+
+    if !config.auth.enabled && wildcard_cors {
+        anyhow::bail!(
+            "Refusing to start the HTTP API with auth.enabled=false and wildcard CORS. \
+             This would let any browser origin read unauthenticated Cerememory responses. \
+             Remove '*' from http.cors_origins or enable auth with configured auth.api_keys."
+        );
     }
 
-    anyhow::bail!(
-        "Refusing to start the HTTP API with auth.enabled=false on non-loopback bind address '{}'. \
-         This would expose an unauthenticated Cerememory API to the network. \
-         Set auth.enabled=true and configure auth.api_keys, or bind http.bind_address to \
-         localhost, 127.0.0.1, or ::1 for local-only use.",
-        config.http.bind_address
-    );
+    if !bind_is_loopback {
+        if !config.auth.enabled {
+            anyhow::bail!(
+                "Refusing to start the HTTP API with auth.enabled=false on non-loopback bind address '{}'. \
+                 This would expose an unauthenticated Cerememory API to the network. \
+                 Enable auth and terminate TLS in a local reverse proxy, or bind http.bind_address to \
+                 localhost, 127.0.0.1, or ::1 for local-only use.",
+                config.http.bind_address
+            );
+        }
+
+        anyhow::bail!(
+            "Refusing to start the plaintext HTTP API on non-loopback bind address '{}'. \
+             HTTP transport does not terminate TLS. Bind http.bind_address to localhost, \
+             127.0.0.1, or ::1 behind a TLS reverse proxy, or use the gRPC TLS listener for \
+             network access.",
+            config.http.bind_address
+        );
+    }
+
+    Ok(())
 }
 
 fn load_config(cli: &Cli) -> Result<ServerConfig> {
@@ -1721,12 +1742,16 @@ mod tests {
     }
 
     #[test]
-    fn http_api_allows_non_loopback_bind_when_auth_enabled() {
+    fn http_api_rejects_plaintext_non_loopback_bind_when_auth_enabled() {
         let mut config = ServerConfig::default();
         config.auth.enabled = true;
         config.http.bind_address = "0.0.0.0".to_string();
 
-        ensure_http_api_bind_auth_safe(&config).unwrap();
+        let err = ensure_http_api_bind_auth_safe(&config).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("plaintext HTTP API"), "{message}");
+        assert!(message.contains("0.0.0.0"), "{message}");
+        assert!(message.contains("TLS"), "{message}");
     }
 
     #[test]
@@ -1740,9 +1765,22 @@ mod tests {
             let message = err.to_string();
             assert!(message.contains("auth.enabled=false"), "{message}");
             assert!(message.contains(bind_address), "{message}");
-            assert!(message.contains("auth.enabled=true"), "{message}");
+            assert!(message.contains("Enable auth"), "{message}");
             assert!(message.contains("localhost"), "{message}");
         }
+    }
+
+    #[test]
+    fn http_api_rejects_wildcard_cors_without_auth() {
+        let mut config = ServerConfig::default();
+        config.auth.enabled = false;
+        config.http.bind_address = "127.0.0.1".to_string();
+        config.http.cors_origins = vec!["*".to_string()];
+
+        let err = ensure_http_api_bind_auth_safe(&config).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("wildcard CORS"), "{message}");
+        assert!(message.contains("auth.enabled=false"), "{message}");
     }
 
     #[test]

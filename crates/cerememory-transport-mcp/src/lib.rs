@@ -250,6 +250,8 @@ struct InspectParams {
 struct ExportParams {
     /// Export format (default: "cma"; "jsonl" alias supported)
     format: Option<String>,
+    /// Include raw journal records. Default false. When true, encrypt must also be true.
+    include_raw_journal: Option<bool>,
     /// Encrypt the archive with ChaCha20-Poly1305 AEAD (default: false). Requires encryption_key.
     encrypt: Option<bool>,
     /// Passphrase for archive encryption. Required when encrypt is true. Use a strong passphrase (16+ chars recommended).
@@ -470,7 +472,7 @@ impl CerememoryHttpClient {
         }
 
         let api_key = api_key.filter(|value| !value.trim().is_empty());
-        validate_http_api_key_upstream(&parsed, api_key.is_some())?;
+        validate_http_upstream(&parsed)?;
 
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
@@ -484,7 +486,8 @@ impl CerememoryHttpClient {
 
         let mut builder = reqwest::Client::builder()
             .default_headers(headers)
-            .connect_timeout(Duration::from_secs(10));
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none());
         if let Some(timeout) = timeout {
             builder = builder.timeout(timeout);
         }
@@ -575,21 +578,33 @@ impl CerememoryHttpClient {
     }
 }
 
-fn validate_http_api_key_upstream(
-    parsed: &reqwest::Url,
-    uses_api_key: bool,
-) -> Result<(), CerememoryError> {
-    if !uses_api_key || parsed.scheme() != "http" || upstream_host_is_loopback(parsed) {
+fn validate_http_upstream(parsed: &reqwest::Url) -> Result<(), CerememoryError> {
+    if parsed.host_str().is_none() {
+        return Err(CerememoryError::Validation(
+            "server URL must include a host".to_string(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CerememoryError::Validation(
+            "server URL must not contain username or password components".to_string(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(CerememoryError::Validation(
+            "server URL must not contain query or fragment components".to_string(),
+        ));
+    }
+    if parsed.scheme() != "http" || upstream_host_is_loopback(parsed) {
         return Ok(());
     }
 
     let host = parsed.host_str().unwrap_or("(missing host)");
     Err(CerememoryError::Validation(format!(
-        "Refusing to start MCP proxy with an API key over insecure HTTP upstream '{}'. \
-         Host '{}' is not loopback, so the API key could be sent across the network in plaintext. \
+        "Refusing to start MCP proxy over insecure HTTP upstream. \
+         Host '{}' is not loopback, so requests and export parameters could be sent across the network in plaintext. \
          Use https:// for remote servers, or point --server-url at http://localhost, \
          http://127.0.0.1, or http://[::1] for local-only HTTP.",
-        parsed, host
+        host
     )))
 }
 
@@ -1906,18 +1921,26 @@ impl CerememoryMcpServer {
     }
 
     #[tool(
-        description = "Export all curated memory records and raw journal records as a CMA backup archive file to an explicit new output path. Refuses to overwrite existing files. Optionally encrypted with ChaCha20-Poly1305. Returns metadata and archive size."
+        description = "Export curated memory records as a CMA backup archive file to an explicit new output path. Refuses to overwrite existing files. Raw journal records are excluded by default; include_raw_journal=true requires encryption. Returns metadata and archive size."
     )]
     async fn export(&self, params: Parameters<ExportParams>) -> Result<CallToolResult, McpError> {
         let p = params.0;
         let format = parse_export_format(p.format)?;
         let resolved = resolve_export_output_path(&p.output_path)?;
+        let include_raw_journal = p.include_raw_journal.unwrap_or(false);
+        let encrypt = p.encrypt.unwrap_or(false);
+        if include_raw_journal && !encrypt {
+            return Err(McpError::invalid_params(
+                "include_raw_journal=true requires encrypt=true and encryption_key".to_string(),
+                None,
+            ));
+        }
         let req = ExportRequest {
             header: None,
             format,
             stores: None,
-            include_raw_journal: true,
-            encrypt: p.encrypt.unwrap_or(false),
+            include_raw_journal,
+            encrypt,
             encryption_key: p.encryption_key,
         };
 
@@ -1965,7 +1988,7 @@ impl ServerHandler for CerememoryMcpServer {
                  - forget: Permanently delete memories by UUID (requires confirm=true)\n\
                  - dream_tick: Summarize raw journal entries into episodic summaries\n\
                  - consolidate: Migrate mature episodic memories to semantic store\n\
-                 - export: Export all curated memories and raw journal records to a new CMA archive file (requires output_path)\n\
+                 - export: Export curated memories to a new CMA archive file; raw journal export requires include_raw_journal=true and encryption (requires output_path)\n\
                  - stats: View system statistics and store counts",
             )
     }
@@ -1978,9 +2001,23 @@ pub async fn serve_stdio_http(
     timeout: Option<Duration>,
 ) -> anyhow::Result<()> {
     let base_url = base_url.into();
-    tracing::info!(%base_url, "Starting Cerememory MCP HTTP proxy on stdio");
+    let server_url = safe_server_url_label(&base_url);
+    tracing::info!(%server_url, "Starting Cerememory MCP HTTP proxy on stdio");
     let server = CerememoryMcpServer::from_http(base_url, api_key, timeout)?;
     serve_server_stdio(server).await
+}
+
+fn safe_server_url_label(raw: &str) -> String {
+    match reqwest::Url::parse(raw) {
+        Ok(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            url.as_str().trim_end_matches('/').to_string()
+        }
+        Err(_) => "(invalid URL)".to_string(),
+    }
 }
 
 async fn serve_server_stdio(server: CerememoryMcpServer) -> anyhow::Result<()> {
@@ -2089,9 +2126,9 @@ mod tests {
     }
 
     #[test]
-    fn http_proxy_rejects_api_key_on_non_loopback_http() {
+    fn http_proxy_rejects_non_loopback_http() {
         for url in ["http://192.0.2.10:8420", "http://example.com:8420"] {
-            let err = match CerememoryMcpServer::from_http(url, Some("secret".to_string()), None) {
+            let err = match CerememoryMcpServer::from_http(url, None, None) {
                 Ok(_) => panic!("expected insecure upstream error for {url}"),
                 Err(err) => err,
             };
@@ -2100,9 +2137,25 @@ mod tests {
                 panic!("expected validation error");
             };
             assert!(message.contains("insecure HTTP upstream"), "{message}");
-            assert!(message.contains(url), "{message}");
+            assert!(message.contains("plaintext"), "{message}");
             assert!(message.contains("https://"), "{message}");
             assert!(message.contains("localhost"), "{message}");
+        }
+    }
+
+    #[test]
+    fn http_proxy_rejects_server_url_userinfo_query_and_fragment() {
+        for url in [
+            "http://user:secret@127.0.0.1:8420",
+            "http://127.0.0.1:8420?token=secret",
+            "http://127.0.0.1:8420#secret",
+        ] {
+            let err = match CerememoryMcpServer::from_http(url, None, None) {
+                Ok(_) => panic!("expected unsafe URL component error for {url}"),
+                Err(err) => err,
+            };
+
+            assert!(matches!(err, CerememoryError::Validation(_)));
         }
     }
 
@@ -2468,7 +2521,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn export_tool_includes_raw_journal_records_in_backup_archive() {
+    async fn export_tool_excludes_raw_journal_records_by_default() {
         let dir = unique_test_dir("raw-journal-export");
         let output_path = dir.join("backup.cma");
         let engine = Arc::new(CerememoryEngine::in_memory().unwrap());
@@ -2501,6 +2554,7 @@ mod tests {
         server
             .export(Parameters(ExportParams {
                 format: None,
+                include_raw_journal: None,
                 encrypt: None,
                 encryption_key: None,
                 output_path: output_path.to_string_lossy().into_owned(),
@@ -2521,6 +2575,90 @@ mod tests {
             })
             .await
             .expect("import exported backup archive");
+
+        assert_eq!(imported, 1);
+        assert_eq!(target.raw_journal_count().await.unwrap(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn export_tool_requires_encryption_for_raw_journal_records() {
+        let dir = unique_test_dir("raw-journal-export-requires-encryption");
+        let output_path = dir.join("backup.cma");
+        let engine = Arc::new(CerememoryEngine::in_memory().unwrap());
+        let server = CerememoryMcpServer::new(engine);
+
+        let err = server
+            .export(Parameters(ExportParams {
+                format: None,
+                include_raw_journal: Some(true),
+                encrypt: Some(false),
+                encryption_key: None,
+                output_path: output_path.to_string_lossy().into_owned(),
+            }))
+            .await
+            .expect_err("raw export without encryption must fail");
+
+        assert!(format!("{err:?}").contains("include_raw_journal=true"));
+        assert!(!output_path.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn export_tool_includes_raw_journal_records_when_explicitly_encrypted() {
+        let dir = unique_test_dir("raw-journal-export-encrypted");
+        let output_path = dir.join("backup.cma");
+        let engine = Arc::new(CerememoryEngine::in_memory().unwrap());
+        let server = CerememoryMcpServer::new(engine);
+
+        server
+            .store(Parameters(StoreParams {
+                content: "curated encrypted backup memory".to_string(),
+                store: Some("semantic".to_string()),
+                emotion: None,
+                meta_json: None,
+            }))
+            .await
+            .expect("store curated memory");
+        server
+            .store_raw(Parameters(StoreRawParams {
+                content: "verbatim encrypted raw journal backup payload".to_string(),
+                session_id: "sess-mcp-encrypted-export".to_string(),
+                turn_id: Some("turn-1".to_string()),
+                topic_id: None,
+                source: Some("conversation".to_string()),
+                speaker: Some("user".to_string()),
+                visibility: Some("normal".to_string()),
+                secrecy_level: Some("public".to_string()),
+                meta_json: None,
+            }))
+            .await
+            .expect("store raw journal");
+
+        server
+            .export(Parameters(ExportParams {
+                format: None,
+                include_raw_journal: Some(true),
+                encrypt: Some(true),
+                encryption_key: Some("raw-export-passphrase".to_string()),
+                output_path: output_path.to_string_lossy().into_owned(),
+            }))
+            .await
+            .expect("export encrypted backup archive");
+
+        let archive = std::fs::read(&output_path).expect("read export archive");
+        let target = CerememoryEngine::in_memory().unwrap();
+        let imported = target
+            .lifecycle_import(ImportRequest {
+                header: None,
+                archive_id: "mcp-export-encrypted-raw-journal-test".to_string(),
+                strategy: ImportStrategy::Merge,
+                conflict_resolution: ConflictResolution::KeepImported,
+                decryption_key: Some("raw-export-passphrase".to_string()),
+                archive_data: Some(archive),
+            })
+            .await
+            .expect("import encrypted exported backup archive");
 
         assert_eq!(imported, 2);
         assert_eq!(target.raw_journal_count().await.unwrap(), 1);

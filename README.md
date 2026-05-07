@@ -85,8 +85,8 @@ The recorder accepts Capture Event JSONL, redacts obvious secrets, and writes
 safe raw batches to `/v1/encode/raw/batch`. It defaults automatic records to
 `visibility=normal` and `secrecy_level=sensitive`; curated memory promotion still
 belongs to `dream_tick`.
-If `CEREMEMORY_SERVER_API_KEY` is set, recorder refuses non-loopback plaintext
-HTTP upstreams; use HTTPS for remote servers.
+The recorder refuses non-loopback plaintext HTTP upstreams; use HTTPS for
+remote servers or loopback HTTP for local-only capture.
 
 Once connected, the client can use the core memory tools plus raw/dream workflows:
 
@@ -250,8 +250,8 @@ data_dir = "./data"
 
 [http]
 port = 8420
-bind_address = "127.0.0.1"  # localhost only. "0.0.0.0" for network access.
-cors_origins = []            # Empty = emit no CORS headers
+bind_address = "127.0.0.1"  # keep plaintext HTTP loopback-only; use TLS proxy/gRPC TLS for network access
+cors_origins = []            # Empty = emit no CORS headers. "*" requires auth.
 trusted_proxy_cidrs = []     # Optional trusted reverse proxies
 metrics_enabled = false      # Expose /metrics when true
 

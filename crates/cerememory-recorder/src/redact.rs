@@ -11,7 +11,7 @@ static AUTH_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?imx)
         ^(\s*authorization\s*:\s*)
-        (?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|Basic\s+[A-Za-z0-9+/=]{8,})
+        [^\r\n]*
         "#,
     )
     .unwrap()
@@ -29,12 +29,14 @@ static HEADER_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
 static ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?ix)
-        \b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|client[_-]?secret|private[_-]?key|password|passwd)
+        \b([A-Za-z0-9_.-]*
+          (?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|client[_-]?secret|private[_-]?key|password|passwd|database[_-]?url)
+          [A-Za-z0-9_.-]*)
         (\s*[:=]\s*)
         (?:
-            "[^"\s]{8,}"
-          | '[^'\s]{8,}'
-          | [A-Za-z0-9._~+/=:-]{8,}
+            "[^"\r\n]+"
+          | '[^'\r\n]+'
+          | [^\s\r\n]+
         )
         "#,
     )
@@ -43,7 +45,7 @@ static ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
 static JSON_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?ix)
-        ("(?:x[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|client[_-]?secret|private[_-]?key|authorization|cookie|set[_-]?cookie|password|passwd)"\s*:\s*")
+        ("(?:[A-Za-z0-9_.-]*(?:x[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|client[_-]?secret|private[_-]?key|authorization|cookie|set[_-]?cookie|password|passwd|database[_-]?url)[A-Za-z0-9_.-]*)"\s*:\s*")
         [^"]+
         (")
         "#,
@@ -130,6 +132,7 @@ fn is_secret_key(key: &str) -> bool {
         || normalized.ends_with("authorization")
         || normalized.ends_with("cookie")
         || normalized.ends_with("privatekey")
+        || normalized.ends_with("databaseurl")
 }
 
 #[cfg(test)]
@@ -140,7 +143,7 @@ mod tests {
     #[test]
     fn redacts_content_secret_patterns() {
         let redacted = redact_string(
-            r#"Authorization: Bearer sk-test-123456789 api_key="abcdef123456" password=supersecret123"#,
+            "Authorization: Bearer sk-test-123456789\napi_key=\"abcdef123456\" password=supersecret123",
         );
         assert!(redacted.contains("Authorization: [REDACTED]"));
         assert!(redacted.contains("api_key=[REDACTED]"));
@@ -162,6 +165,22 @@ mod tests {
         assert!(redacted.contains("[REDACTED PRIVATE KEY]"));
         assert!(!redacted.contains("dXNlcjpwYXNz"));
         assert!(!redacted.contains("AKIA1234567890ABCDEF"));
+    }
+
+    #[test]
+    fn redacts_prefixed_env_secret_assignments() {
+        let redacted = redact_string(
+            "DB_PASSWORD=p4ssw0rd\nOPENAI_API_KEY=sk-secretvalue123456\nDATABASE_URL=postgres://user:pass@db.example/app\nFOO_TOKEN='token-value'",
+        );
+
+        assert!(redacted.contains("DB_PASSWORD=[REDACTED]"));
+        assert!(redacted.contains("OPENAI_API_KEY=[REDACTED]"));
+        assert!(redacted.contains("DATABASE_URL=[REDACTED]"));
+        assert!(redacted.contains("FOO_TOKEN=[REDACTED]"));
+        assert!(!redacted.contains("p4ssw0rd"));
+        assert!(!redacted.contains("sk-secretvalue123456"));
+        assert!(!redacted.contains("postgres://user:pass"));
+        assert!(!redacted.contains("token-value"));
     }
 
     #[test]

@@ -13,6 +13,7 @@
 mod audit;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Default weight for automatically inferred sequential associations in batch encoding.
@@ -467,6 +468,7 @@ pub struct CerememoryEngine {
 
     // Tamper-evident audit log (optional for in-memory/test engines).
     audit_log: Option<AuditLog>,
+    plaintext_text_index_paths_to_remove: Vec<PathBuf>,
 
     // Background decay
     background_decay_interval_secs: Option<u64>,
@@ -498,15 +500,38 @@ impl CerememoryEngine {
             ),
             None => None,
         };
+        let store_encryption_enabled = store_codec.is_some();
+        let persist_search_indexes = if store_encryption_enabled && config.persist_search_indexes {
+            warn!(
+                "Disabling persistent full-text search indexes because store encryption is enabled"
+            );
+            false
+        } else {
+            config.persist_search_indexes
+        };
+        let mut plaintext_text_index_paths_to_remove = Vec::new();
+        if store_encryption_enabled && !persist_search_indexes {
+            if let Some(path) = &config.index_path {
+                plaintext_text_index_paths_to_remove.push(PathBuf::from(path));
+            }
+            if let Some(path) = &config.raw_journal_path {
+                plaintext_text_index_paths_to_remove
+                    .push(raw_text_index_path_for_store_path(Path::new(path)));
+            }
+        }
 
         let raw_journal = match &config.raw_journal_path {
             Some(p) => match &store_codec {
                 Some(codec) => RawJournalStore::open_with_codec_and_text_index_persistence(
                     p,
                     codec.clone(),
-                    config.persist_search_indexes,
+                    persist_search_indexes,
                 )?,
-                None => RawJournalStore::open(p)?,
+                None => RawJournalStore::open_with_codec_and_text_index_persistence(
+                    p,
+                    cerememory_store_common::StoreRecordCodec::plaintext(),
+                    persist_search_indexes,
+                )?,
             },
             None => RawJournalStore::open_in_memory()?,
         };
@@ -527,7 +552,7 @@ impl CerememoryEngine {
             None => SemanticStore::open_in_memory()?,
         };
 
-        let text_index = match (&config.index_path, config.persist_search_indexes) {
+        let text_index = match (&config.index_path, persist_search_indexes) {
             (Some(p), true) => match TextIndex::open(p) {
                 Ok(idx) => idx,
                 Err(e) => {
@@ -597,6 +622,7 @@ impl CerememoryEngine {
             review_policy: config.review_policy,
             llm_provider: config.llm_provider,
             audit_log,
+            plaintext_text_index_paths_to_remove,
             background_decay_interval_secs: config.background_decay_interval_secs,
             decay_state: tokio::sync::Mutex::new(None),
             background_dream_interval_secs: config.background_dream_interval_secs,
@@ -630,6 +656,7 @@ impl CerememoryEngine {
             .migrate_plaintext_records_to_encrypted()
             .await?;
         let vector_index = self.vector_index.migrate_plaintext_records_to_encrypted()?;
+        let removed_plaintext_text_indexes = self.remove_stale_plaintext_text_indexes()?;
 
         info!(
             raw_total = raw_journal.records_total,
@@ -650,6 +677,7 @@ impl CerememoryEngine {
             vector_total = vector_index.records_total,
             vector_migrated = vector_index.records_migrated,
             vector_already_encrypted = vector_index.records_already_encrypted,
+            removed_plaintext_text_indexes,
             "Store encryption migration completed"
         );
 
@@ -677,6 +705,7 @@ impl CerememoryEngine {
                 "procedural": stats.procedural,
                 "emotional": stats.emotional,
                 "vector_index": stats.vector_index,
+                "removed_plaintext_text_indexes": removed_plaintext_text_indexes,
             }),
         )?;
 
@@ -699,6 +728,16 @@ impl CerememoryEngine {
             audit_log.append(operation, record_ids, store_types, summary)?;
         }
         Ok(())
+    }
+
+    fn remove_stale_plaintext_text_indexes(&self) -> Result<usize, CerememoryError> {
+        let mut removed = 0;
+        for path in &self.plaintext_text_index_paths_to_remove {
+            if remove_plaintext_text_index_path(path)? {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     fn raw_text_index_audit_summary(status: &RawJournalTextIndexStatus) -> serde_json::Value {
@@ -5353,6 +5392,48 @@ fn degrade_text(text: &str, fidelity: f64) -> String {
     result.join(" ")
 }
 
+fn raw_text_index_path_for_store_path(path: &Path) -> PathBuf {
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("raw_journal");
+    path.with_file_name(format!("{stem}_text_index"))
+}
+
+fn remove_plaintext_text_index_path(path: &Path) -> Result<bool, CerememoryError> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(CerememoryError::Storage(format!(
+                "Failed to inspect plaintext text index '{}': {err}",
+                path.display()
+            )));
+        }
+    };
+
+    if metadata.file_type().is_symlink() {
+        return Err(CerememoryError::Validation(format!(
+            "Refusing to remove symlinked plaintext text index '{}'",
+            path.display()
+        )));
+    }
+    if !metadata.is_dir() {
+        return Err(CerememoryError::Validation(format!(
+            "Refusing to remove plaintext text index '{}' because it is not a directory",
+            path.display()
+        )));
+    }
+
+    std::fs::remove_dir_all(path).map_err(|err| {
+        CerememoryError::Storage(format!(
+            "Failed to remove plaintext text index '{}': {err}",
+            path.display()
+        ))
+    })?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5773,6 +5854,43 @@ mod tests {
         let err = engine.migrate_store_encryption().await.unwrap_err();
 
         assert!(matches!(err, CerememoryError::Validation(_)));
+    }
+
+    #[tokio::test]
+    async fn store_encryption_migration_removes_plaintext_search_index_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let plaintext = CerememoryEngine::new(persistent_engine_config(&dir)).unwrap();
+        plaintext
+            .encode_store(text_store_req(
+                "legacy indexed semantic memory",
+                Some(StoreType::Semantic),
+            ))
+            .await
+            .unwrap();
+        plaintext
+            .encode_store_raw(raw_text_store_req(
+                "sess-index-migrate",
+                "legacy indexed raw memory",
+                RawVisibility::Normal,
+                SecrecyLevel::Public,
+            ))
+            .await
+            .unwrap();
+        drop(plaintext);
+
+        let text_index_path = dir.path().join("text_index");
+        let raw_text_index_path = dir.path().join("raw_journal_text_index");
+        assert!(text_index_path.exists());
+        assert!(raw_text_index_path.exists());
+
+        let mut config = persistent_engine_config(&dir);
+        config.store_encryption_passphrase = Some("migration passphrase".to_string());
+        config.persist_search_indexes = true;
+        let encrypted = CerememoryEngine::new(config).unwrap();
+        encrypted.migrate_store_encryption().await.unwrap();
+
+        assert!(!text_index_path.exists());
+        assert!(!raw_text_index_path.exists());
     }
 
     #[tokio::test]

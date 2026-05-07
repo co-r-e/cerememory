@@ -74,9 +74,9 @@ API keys on the command line:
 export CEREMEMORY_SERVER_API_KEY='...'
 ```
 
-When `CEREMEMORY_SERVER_API_KEY` is set, the recorder refuses to send it to a
-non-loopback `http://` URL. Use `https://` for remote servers, or local-only
-`http://localhost`, `http://127.0.0.1`, or `http://[::1]`.
+The recorder refuses non-loopback `http://` URLs so raw capture payloads are not
+sent across the network in plaintext. Use `https://` for remote servers, or
+local-only `http://localhost`, `http://127.0.0.1`, or `http://[::1]`.
 
 `ingest` sends `/v1/encode/raw/batch` requests. Failed batches are written as
 recorder-owned `batch-*.jsonl` files under `~/.cerememory/recorder/spool` by

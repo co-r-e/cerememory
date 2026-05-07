@@ -25,7 +25,7 @@ pub async fn run_ingest(config: RecorderConfig) -> Result<IngestStats, RecorderE
 }
 
 pub async fn ingest_reader<R>(
-    reader: R,
+    mut reader: R,
     config: RecorderConfig,
 ) -> Result<IngestStats, RecorderError>
 where
@@ -41,14 +41,13 @@ where
 
     let mut stats = IngestStats::default();
     let mut batch = Vec::new();
-    let mut lines = reader.lines();
     let mut interval = tokio::time::interval(config.flush_interval);
     let mut line_number = 0usize;
     let mut dedupe = RecentDedupe::new(DEDUPE_WINDOW);
 
     loop {
         tokio::select! {
-            line = lines.next_line() => {
+            line = read_bounded_line(&mut reader, config.max_event_bytes) => {
                 let line = match line {
                     Ok(Some(line)) => line,
                     Ok(None) => {
@@ -60,7 +59,7 @@ where
                             &spool,
                             &mut batch,
                             &mut stats,
-                            RecorderError::Io(err),
+                            err,
                         ));
                     }
                 };
@@ -112,6 +111,55 @@ where
     }
 
     Ok(stats)
+}
+
+async fn read_bounded_line<R>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, RecorderError>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut bytes = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(available.len(), |position| position + 1);
+        let size = bytes.len().saturating_add(take);
+        if size > max_bytes {
+            return Err(RecorderError::EventTooLarge {
+                size,
+                limit: max_bytes,
+            });
+        }
+        bytes.extend_from_slice(&available[..take]);
+        reader.consume(take);
+
+        if newline.is_some() {
+            break;
+        }
+    }
+
+    if bytes.ends_with(b"\n") {
+        bytes.pop();
+        if bytes.ends_with(b"\r") {
+            bytes.pop();
+        }
+    }
+
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|err| RecorderError::InvalidEvent {
+            line: 0,
+            message: format!("event is not valid UTF-8: {err}"),
+        })
 }
 
 fn spool_pending_before_error(
@@ -209,5 +257,35 @@ impl RecentDedupe {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::BufReader;
+
+    #[tokio::test]
+    async fn bounded_line_reader_rejects_line_before_unbounded_allocation() {
+        let input = [b'a'; 33];
+        let mut reader = BufReader::new(&input[..]);
+
+        let err = read_bounded_line(&mut reader, 32).await.unwrap_err();
+        assert!(matches!(
+            err,
+            RecorderError::EventTooLarge { limit: 32, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_returns_line_without_terminator() {
+        let input = b"{\"ok\":true}\r\nnext\n";
+        let mut reader = BufReader::new(&input[..]);
+
+        let first = read_bounded_line(&mut reader, 64).await.unwrap().unwrap();
+        let second = read_bounded_line(&mut reader, 64).await.unwrap().unwrap();
+
+        assert_eq!(first, "{\"ok\":true}");
+        assert_eq!(second, "next");
     }
 }
