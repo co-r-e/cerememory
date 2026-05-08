@@ -116,7 +116,7 @@ struct RecallParams {
     stores: Option<String>,
     /// Whether to reconsolidate recalled memories (default: true).
     reconsolidate: Option<bool>,
-    /// Activation depth for spreading activation (default: 2).
+    /// Activation depth for spreading activation (default: 2, range: 0-8).
     activation_depth: Option<u32>,
 }
 
@@ -130,7 +130,7 @@ struct RecallRawParams {
     start: Option<String>,
     /// Optional end time in RFC3339 format.
     end: Option<String>,
-    /// Maximum results (default: 10).
+    /// Maximum results (default: 10, range: 1-1000).
     limit: Option<u32>,
     /// Include private scratch records (default: false).
     include_private_scratch: Option<bool>,
@@ -154,9 +154,9 @@ struct TimelineParams {
 struct AssociateParams {
     /// UUID of the record to find associations for
     record_id: String,
-    /// Maximum association depth (default: 1)
+    /// Maximum association depth (default: 1, range: 1-8)
     depth: Option<u32>,
-    /// Maximum results (default: 10)
+    /// Maximum results (default: 10, range: 1-256)
     limit: Option<u32>,
 }
 
@@ -184,7 +184,7 @@ struct DreamTickParams {
     session_id: Option<String>,
     /// If true, only preview what would be processed (default: false).
     dry_run: Option<bool>,
-    /// Maximum number of session/topic/day groups to process (default: 10).
+    /// Maximum number of session/topic/day groups to process (default: 10, range: 1-1000).
     max_groups: Option<u32>,
     /// If true, promote eligible dream summaries into semantic memory (default: true).
     promote_semantic: Option<bool>,
@@ -198,7 +198,7 @@ struct DreamTickParams {
 
 #[derive(Deserialize, JsonSchema)]
 struct ReviewTickParams {
-    /// Maximum due candidates to return (default: 10).
+    /// Maximum due candidates to return (default: 10, range: 1-1000).
     limit: Option<u32>,
     /// Comma-separated store type filter. Omit to scan all curated stores.
     stores: Option<String>,
@@ -210,7 +210,7 @@ struct ReviewTickParams {
 
 #[derive(Deserialize, JsonSchema)]
 struct ReviewQueueParams {
-    /// Maximum candidates to return (default: 10).
+    /// Maximum candidates to return (default: 10, range: 1-1000).
     limit: Option<u32>,
     /// Comma-separated store type filter. Omit to scan all curated stores.
     stores: Option<String>,
@@ -1047,6 +1047,53 @@ fn require_non_empty_content(content: &str) -> Result<(), McpError> {
     Ok(())
 }
 
+fn parse_mcp_u32_range(
+    value: Option<u32>,
+    default: u32,
+    min: u32,
+    max: u32,
+    label: &str,
+) -> Result<u32, McpError> {
+    let value = value.unwrap_or(default);
+    if value < min || value > max {
+        return Err(McpError::invalid_params(
+            format!("{label} must be between {min} and {max}"),
+            None,
+        ));
+    }
+    Ok(value)
+}
+
+fn parse_mcp_recall_limit(value: Option<u32>) -> Result<u32, McpError> {
+    parse_mcp_u32_range(value, DEFAULT_RECALL_LIMIT, 1, MAX_RECALL_LIMIT, "limit")
+}
+
+fn parse_mcp_activation_depth(value: Option<u32>) -> Result<u32, McpError> {
+    parse_mcp_u32_range(
+        value,
+        DEFAULT_ACTIVATION_DEPTH,
+        0,
+        MAX_RECALL_ACTIVATION_DEPTH,
+        "activation_depth",
+    )
+}
+
+fn parse_mcp_associate_depth(value: Option<u32>) -> Result<u32, McpError> {
+    parse_mcp_u32_range(value, 1, 1, MAX_RECALL_ACTIVATION_DEPTH, "depth")
+}
+
+fn parse_mcp_associate_limit(value: Option<u32>) -> Result<u32, McpError> {
+    parse_mcp_u32_range(value, 10, 1, MAX_RECALL_ASSOCIATE_LIMIT, "limit")
+}
+
+fn parse_mcp_dream_max_groups(value: Option<u32>) -> Result<u32, McpError> {
+    parse_mcp_u32_range(value, 10, 1, MAX_DREAM_GROUPS, "max_groups")
+}
+
+fn parse_mcp_review_limit(value: Option<u32>) -> Result<u32, McpError> {
+    parse_mcp_u32_range(value, DEFAULT_RECALL_LIMIT, 1, MAX_REVIEW_LIMIT, "limit")
+}
+
 fn parse_export_format(format: Option<String>) -> Result<String, McpError> {
     let format = format.unwrap_or_else(|| "cma".to_string());
     if format.eq_ignore_ascii_case("cma") || format.eq_ignore_ascii_case("jsonl") {
@@ -1390,7 +1437,7 @@ impl CerememoryMcpServer {
     }
 
     #[tool(
-        description = "Store multiple memory records in a batch with automatic cross-record association. Standard mode uses no external LLM API; each record may include caller-supplied meta_json. Accepts a JSON array string. Returns JSON: {results (array of {record_id, store, initial_fidelity, associations_created}), associations_inferred}."
+        description = "Store multiple memory records in a batch with automatic cross-record association. Standard mode uses no external LLM API; each record may include caller-supplied meta_json. Accepts a JSON array string with up to 1000 records. Returns JSON: {results (array of {record_id, store, initial_fidelity, associations_created}), associations_inferred}."
     )]
     async fn batch_store(
         &self,
@@ -1407,6 +1454,15 @@ impl CerememoryMcpServer {
                     None,
                 )
             })?;
+        if records.len() > MAX_BATCH_RECORDS {
+            return Err(McpError::invalid_params(
+                format!(
+                    "records_json contains {} records; maximum is {MAX_BATCH_RECORDS}",
+                    records.len()
+                ),
+                None,
+            ));
+        }
 
         for r in &records {
             require_non_empty_content(&r.content)?;
@@ -1433,7 +1489,7 @@ impl CerememoryMcpServer {
     }
 
     #[tool(
-        description = "Preserve multiple raw journal entries in one batch. Standard mode uses no external LLM API; each raw record may include caller-supplied meta_json explaining why it is preserved. Accepts a JSON array string. Returns JSON: {results (array of {record_id, session_id, visibility, secrecy_level})}."
+        description = "Preserve multiple raw journal entries in one batch. Standard mode uses no external LLM API; each raw record may include caller-supplied meta_json explaining why it is preserved. Accepts a JSON array string with up to 1000 records. Returns JSON: {results (array of {record_id, session_id, visibility, secrecy_level})}."
     )]
     async fn batch_store_raw(
         &self,
@@ -1449,6 +1505,15 @@ impl CerememoryMcpServer {
                     None,
                 )
             })?;
+        if records.len() > MAX_BATCH_RECORDS {
+            return Err(McpError::invalid_params(
+                format!(
+                    "records_json contains {} raw records; maximum is {MAX_BATCH_RECORDS}",
+                    records.len()
+                ),
+                None,
+            ));
+        }
 
         let mut encode_records = Vec::with_capacity(records.len());
         for record in records {
@@ -1506,11 +1571,11 @@ impl CerememoryMcpServer {
                 ..Default::default()
             },
             stores,
-            limit: p.limit.unwrap_or(10).clamp(1, 1000),
+            limit: parse_mcp_recall_limit(p.limit)?,
             min_fidelity: None,
             include_decayed: false,
             reconsolidate: p.reconsolidate.unwrap_or(DEFAULT_RECONSOLIDATE),
-            activation_depth: p.activation_depth.unwrap_or(DEFAULT_ACTIVATION_DEPTH),
+            activation_depth: parse_mcp_activation_depth(p.activation_depth)?,
             recall_mode: RecallMode::Perfect,
         };
 
@@ -1581,7 +1646,7 @@ impl CerememoryMcpServer {
                 session_id: p.session_id.filter(|value| !value.trim().is_empty()),
                 query: p.query.filter(|value| !value.trim().is_empty()),
                 temporal,
-                limit: p.limit.unwrap_or(10).clamp(1, 1000),
+                limit: parse_mcp_recall_limit(p.limit)?,
                 include_private_scratch: p.include_private_scratch.unwrap_or(false),
                 include_sealed: p.include_sealed.unwrap_or(false),
                 secrecy_levels: parse_secrecy_levels_list(p.secrecy_levels)?,
@@ -1703,9 +1768,9 @@ impl CerememoryMcpServer {
             header: None,
             record_id,
             association_types: None,
-            depth: p.depth.unwrap_or(1),
+            depth: parse_mcp_associate_depth(p.depth)?,
             min_weight: 0.0,
-            limit: p.limit.unwrap_or(10),
+            limit: parse_mcp_associate_limit(p.limit)?,
         };
 
         let resp = self
@@ -1790,7 +1855,7 @@ impl CerememoryMcpServer {
                 header: None,
                 session_id: p.session_id.filter(|value| !value.trim().is_empty()),
                 dry_run: p.dry_run.unwrap_or(false),
-                max_groups: p.max_groups.unwrap_or(10),
+                max_groups: parse_mcp_dream_max_groups(p.max_groups)?,
                 promote_semantic: p.promote_semantic.unwrap_or(true),
                 include_private_scratch: p.include_private_scratch.unwrap_or(false),
                 include_sealed: p.include_sealed.unwrap_or(false),
@@ -1815,7 +1880,7 @@ impl CerememoryMcpServer {
                 header: None,
                 stores: parse_store_list(p.stores)?,
                 now: None,
-                limit: p.limit.unwrap_or(10).clamp(1, 1000),
+                limit: parse_mcp_review_limit(p.limit)?,
                 dry_run: p.dry_run.unwrap_or(false),
                 include_pinned: p.include_pinned.unwrap_or(false),
             })
@@ -1838,7 +1903,7 @@ impl CerememoryMcpServer {
                 header: None,
                 stores: parse_store_list(p.stores)?,
                 now: None,
-                limit: p.limit.unwrap_or(10).clamp(1, 1000),
+                limit: parse_mcp_review_limit(p.limit)?,
                 include_pinned: p.include_pinned.unwrap_or(false),
                 statuses: None,
             })
@@ -2226,6 +2291,77 @@ mod tests {
         assert_eq!(
             parse_export_format(Some("jsonl".to_string())).unwrap(),
             "cma".to_string()
+        );
+    }
+
+    #[test]
+    fn parse_mcp_recall_limit_rejects_out_of_range_values() {
+        assert_eq!(parse_mcp_recall_limit(None).unwrap(), DEFAULT_RECALL_LIMIT);
+        assert_eq!(
+            parse_mcp_recall_limit(Some(MAX_RECALL_LIMIT)).unwrap(),
+            MAX_RECALL_LIMIT
+        );
+
+        let zero = parse_mcp_recall_limit(Some(0)).unwrap_err();
+        assert!(zero.message.contains("limit"), "{}", zero.message);
+
+        let too_large = parse_mcp_recall_limit(Some(MAX_RECALL_LIMIT + 1)).unwrap_err();
+        assert!(too_large.message.contains("limit"), "{}", too_large.message);
+    }
+
+    #[test]
+    fn parse_mcp_activation_depth_rejects_out_of_range_values() {
+        assert_eq!(
+            parse_mcp_activation_depth(None).unwrap(),
+            DEFAULT_ACTIVATION_DEPTH
+        );
+        assert_eq!(
+            parse_mcp_activation_depth(Some(MAX_RECALL_ACTIVATION_DEPTH)).unwrap(),
+            MAX_RECALL_ACTIVATION_DEPTH
+        );
+
+        let err = parse_mcp_activation_depth(Some(MAX_RECALL_ACTIVATION_DEPTH + 1)).unwrap_err();
+        assert!(err.message.contains("activation_depth"), "{}", err.message);
+    }
+
+    #[test]
+    fn parse_mcp_associate_bounds_reject_out_of_range_values() {
+        assert_eq!(parse_mcp_associate_depth(None).unwrap(), 1);
+        assert_eq!(parse_mcp_associate_limit(None).unwrap(), 10);
+
+        let depth_zero = parse_mcp_associate_depth(Some(0)).unwrap_err();
+        assert!(
+            depth_zero.message.contains("depth"),
+            "{}",
+            depth_zero.message
+        );
+
+        let limit_too_large =
+            parse_mcp_associate_limit(Some(MAX_RECALL_ASSOCIATE_LIMIT + 1)).unwrap_err();
+        assert!(
+            limit_too_large.message.contains("limit"),
+            "{}",
+            limit_too_large.message
+        );
+    }
+
+    #[test]
+    fn parse_mcp_dream_and_review_limits_reject_out_of_range_values() {
+        assert_eq!(parse_mcp_dream_max_groups(None).unwrap(), 10);
+        assert_eq!(parse_mcp_review_limit(None).unwrap(), DEFAULT_RECALL_LIMIT);
+
+        let max_groups = parse_mcp_dream_max_groups(Some(MAX_DREAM_GROUPS + 1)).unwrap_err();
+        assert!(
+            max_groups.message.contains("max_groups"),
+            "{}",
+            max_groups.message
+        );
+
+        let review_zero = parse_mcp_review_limit(Some(0)).unwrap_err();
+        assert!(
+            review_zero.message.contains("limit"),
+            "{}",
+            review_zero.message
         );
     }
 

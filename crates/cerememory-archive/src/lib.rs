@@ -18,6 +18,9 @@ use cerememory_core::error::CerememoryError;
 use cerememory_core::protocol::ExportResponse;
 use cerememory_core::types::{MemoryRecord, RawJournalRecord, StoreType};
 pub use format::ArchiveBundle;
+pub use importer::MAX_ARCHIVE_SIZE;
+
+pub const MAX_ENCRYPTED_ARCHIVE_SIZE: usize = MAX_ARCHIVE_SIZE + crypto::ENCRYPTED_OVERHEAD_BYTES;
 
 pub(crate) fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
     let bytes = bytes.as_ref();
@@ -142,12 +145,13 @@ pub fn import_records_with_key(
     data: &[u8],
     decryption_key: Option<&[u8; 32]>,
 ) -> Result<Vec<MemoryRecord>, CerememoryError> {
-    let plaintext = if let Some(key) = decryption_key {
-        crypto::decrypt(data, key)?
+    if let Some(key) = decryption_key {
+        validate_encrypted_archive_size(data.len())?;
+        let plaintext = crypto::decrypt(data, key)?;
+        import_records(&plaintext)
     } else {
-        data.to_vec()
-    };
-    import_records(&plaintext)
+        import_records(data)
+    }
 }
 
 /// Import a mixed archive bundle with optional decryption.
@@ -155,12 +159,22 @@ pub fn import_bundle_with_key(
     data: &[u8],
     decryption_key: Option<&[u8; 32]>,
 ) -> Result<ArchiveBundle, CerememoryError> {
-    let plaintext = if let Some(key) = decryption_key {
-        crypto::decrypt(data, key)?
+    if let Some(key) = decryption_key {
+        validate_encrypted_archive_size(data.len())?;
+        let plaintext = crypto::decrypt(data, key)?;
+        import_bundle(&plaintext)
     } else {
-        data.to_vec()
-    };
-    import_bundle(&plaintext)
+        import_bundle(data)
+    }
+}
+
+fn validate_encrypted_archive_size(size: usize) -> Result<(), CerememoryError> {
+    if size > MAX_ENCRYPTED_ARCHIVE_SIZE {
+        return Err(CerememoryError::ImportConflict(format!(
+            "Encrypted archive too large: {size} bytes (max {MAX_ENCRYPTED_ARCHIVE_SIZE})"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -396,6 +410,15 @@ mod tests {
         let (encrypted, _) = export_filtered(&records, None, Some(&key)).unwrap();
         let result = import_records_with_key(&encrypted, Some(&wrong));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn encrypted_import_rejects_oversized_ciphertext_before_decrypt() {
+        let err = validate_encrypted_archive_size(MAX_ENCRYPTED_ARCHIVE_SIZE + 1).unwrap_err();
+        assert!(matches!(
+            err,
+            CerememoryError::ImportConflict(message) if message.contains("Encrypted archive too large")
+        ));
     }
 
     #[test]

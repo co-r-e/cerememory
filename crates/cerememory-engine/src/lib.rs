@@ -27,8 +27,7 @@ const ALL_STORES: [StoreType; 5] = [
     StoreType::Emotional,
     StoreType::Working,
 ];
-const MAX_RECALL_ASSOCIATE_DEPTH: u32 = 8;
-const MAX_RECALL_ASSOCIATE_LIMIT: u32 = 256;
+const MAX_RECALL_ASSOCIATE_DEPTH: u32 = MAX_RECALL_ACTIVATION_DEPTH;
 const REVIEW_MIN_INTERVAL_SECS: i64 = 15 * 60;
 const REVIEW_MAX_INTERVAL_SECS: i64 = 180 * 24 * 60 * 60;
 const REVIEW_FRESHNESS_STALE_THRESHOLD: f64 = 0.35;
@@ -1438,6 +1437,42 @@ impl CerememoryEngine {
         }
     }
 
+    fn validate_u32_max(value: u32, max: u32, label: &str) -> Result<usize, CerememoryError> {
+        if value > max {
+            return Err(CerememoryError::Validation(format!(
+                "{label} {value} exceeds maximum of {max}"
+            )));
+        }
+        Ok(value as usize)
+    }
+
+    fn validate_u32_range(
+        value: u32,
+        min: u32,
+        max: u32,
+        label: &str,
+    ) -> Result<usize, CerememoryError> {
+        if value < min || value > max {
+            return Err(CerememoryError::Validation(format!(
+                "{label} {value} must be between {min} and {max}"
+            )));
+        }
+        Ok(value as usize)
+    }
+
+    fn add_scanned_count(total: &mut u32, count: usize) {
+        *total = total.saturating_add(count.min(u32::MAX as usize) as u32);
+    }
+
+    fn validate_temporal_range(range: &TemporalRange, label: &str) -> Result<(), CerememoryError> {
+        if range.start > range.end {
+            return Err(CerememoryError::Validation(format!(
+                "{label} start must be earlier than or equal to end"
+            )));
+        }
+        Ok(())
+    }
+
     fn validate_optional_unit_interval(
         value: Option<f64>,
         label: &str,
@@ -2712,9 +2747,15 @@ impl CerememoryEngine {
         &self,
         req: EncodeStoreRawRequest,
     ) -> Result<EncodeStoreRawResponse, CerememoryError> {
+        let record = Self::raw_record_from_request(req);
+        record.validate()?;
+        self.append_raw_record(record, true).await
+    }
+
+    fn raw_record_from_request(req: EncodeStoreRawRequest) -> RawJournalRecord {
         let metadata = req.metadata.unwrap_or_else(|| serde_json::json!({}));
         let meta = Self::build_record_meta(req.meta, "encode.store_raw");
-        let record = RawJournalRecord {
+        RawJournalRecord {
             id: Uuid::now_v7(),
             session_id: req.session_id,
             turn_id: req.turn_id,
@@ -2730,31 +2771,51 @@ impl CerememoryEngine {
             meta,
             derived_memory_ids: Vec::new(),
             suppressed: false,
-        };
-        record.validate()?;
+        }
+    }
+
+    async fn append_raw_record(
+        &self,
+        record: RawJournalRecord,
+        audit_individual: bool,
+    ) -> Result<EncodeStoreRawResponse, CerememoryError> {
+        let session_id = record.session_id.clone();
+        let visibility = record.visibility;
+        let secrecy_level = record.secrecy_level;
         let outcome = self
             .raw_journal
             .append_with_index_report(record.clone())
             .await?;
         let record_id = outcome.record_id;
         Self::warn_raw_text_index_degradation("encode.store_raw", record_id, &outcome.text_index);
-        self.audit_event(
-            "encode.store_raw",
-            vec![record_id],
-            Vec::new(),
-            serde_json::json!({
-                "record_id": record_id,
-                "visibility": record.visibility,
-                "secrecy_level": record.secrecy_level,
-                "text_index": Self::raw_text_index_audit_summary(&outcome.text_index),
-            }),
-        )?;
+        if audit_individual {
+            if let Err(err) = self.audit_event(
+                "encode.store_raw",
+                vec![record_id],
+                Vec::new(),
+                serde_json::json!({
+                    "record_id": record_id,
+                    "visibility": visibility,
+                    "secrecy_level": secrecy_level,
+                    "text_index": Self::raw_text_index_audit_summary(&outcome.text_index),
+                }),
+            ) {
+                if let Err(cleanup_err) = self.raw_journal.delete(&record_id).await {
+                    warn!(
+                        record_id = %record_id,
+                        error = %cleanup_err,
+                        "Failed to roll back raw record after audit error"
+                    );
+                }
+                return Err(err);
+            }
+        }
 
         Ok(EncodeStoreRawResponse {
             record_id,
-            session_id: record.session_id,
-            visibility: record.visibility,
-            secrecy_level: record.secrecy_level,
+            session_id,
+            visibility,
+            secrecy_level,
         })
     }
 
@@ -2763,18 +2824,61 @@ impl CerememoryEngine {
         &self,
         req: EncodeBatchStoreRawRequest,
     ) -> Result<EncodeBatchStoreRawResponse, CerememoryError> {
-        let mut results = Vec::with_capacity(req.records.len());
-        for record in req.records {
-            results.push(self.encode_store_raw(record).await?);
+        if req.records.len() > MAX_BATCH_RECORDS {
+            return Err(CerememoryError::Validation(format!(
+                "Raw batch size {} exceeds maximum of {MAX_BATCH_RECORDS}",
+                req.records.len()
+            )));
         }
-        self.audit_event(
+        let mut records = Vec::with_capacity(req.records.len());
+        for req in req.records {
+            let record = Self::raw_record_from_request(req);
+            record.validate()?;
+            records.push(record);
+        }
+
+        let mut results = Vec::with_capacity(records.len());
+        let mut appended_ids = Vec::new();
+        for record in records {
+            let record_id = record.id;
+            match self.append_raw_record(record, false).await {
+                Ok(response) => {
+                    appended_ids.push(record_id);
+                    results.push(response);
+                }
+                Err(err) => {
+                    for appended_id in appended_ids {
+                        if let Err(cleanup_err) = self.raw_journal.delete(&appended_id).await {
+                            warn!(
+                                record_id = %appended_id,
+                                error = %cleanup_err,
+                                "Failed to roll back raw batch record after append error"
+                            );
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        if let Err(err) = self.audit_event(
             "encode.batch_raw",
             results.iter().map(|result| result.record_id).collect(),
             Vec::new(),
             serde_json::json!({
                 "records": results.len(),
             }),
-        )?;
+        ) {
+            for result in &results {
+                if let Err(cleanup_err) = self.raw_journal.delete(&result.record_id).await {
+                    warn!(
+                        record_id = %result.record_id,
+                        error = %cleanup_err,
+                        "Failed to roll back raw batch record after audit error"
+                    );
+                }
+            }
+            return Err(err);
+        }
         Ok(EncodeBatchStoreRawResponse { results })
     }
 
@@ -2783,28 +2887,36 @@ impl CerememoryEngine {
         &self,
         req: RecallRawQueryRequest,
     ) -> Result<RecallRawQueryResponse, CerememoryError> {
+        let limit = Self::validate_u32_range(req.limit, 1, MAX_RECALL_LIMIT, "recall.raw limit")?;
+        if let Some(ref temporal) = req.temporal {
+            Self::validate_temporal_range(temporal, "recall.raw temporal")?;
+        }
         let secrecy_levels = req.secrecy_levels.as_deref();
-        let query_lower = req.query.as_ref().map(|query| query.trim().to_lowercase());
+        let normalized_query = req
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|query| !query.is_empty())
+            .map(str::to_string);
+        let query_lower = normalized_query.as_ref().map(|query| query.to_lowercase());
         let session_filter = req
             .session_id
             .as_ref()
             .map(|session_id| session_id.trim())
             .filter(|session_id| !session_id.is_empty())
             .map(str::to_string);
+        let recent_only_query =
+            normalized_query.is_none() && session_filter.is_none() && req.temporal.is_none();
 
-        let mut records = match (req.query.as_deref(), &session_filter, &req.temporal) {
+        let mut records = match (normalized_query.as_deref(), &session_filter, &req.temporal) {
             (Some(query), Some(session_id), _) if !query.trim().is_empty() => {
                 self.raw_journal
-                    .search_text(
-                        query,
-                        Some(session_id),
-                        (req.limit as usize).saturating_mul(5),
-                    )
+                    .search_text(query, Some(session_id), limit.saturating_mul(5))
                     .await?
             }
             (Some(query), None, _) if !query.trim().is_empty() => {
                 self.raw_journal
-                    .search_text(query, None, (req.limit as usize).saturating_mul(5))
+                    .search_text(query, None, limit.saturating_mul(5))
                     .await?
             }
             (None, Some(session_id), Some(temporal)) => {
@@ -2843,13 +2955,21 @@ impl CerememoryEngine {
             }
             true
         });
-        records.sort_by(|a, b| {
-            a.created_at
-                .cmp(&b.created_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        if recent_only_query {
+            records.sort_by(|a, b| {
+                b.created_at
+                    .cmp(&a.created_at)
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+        } else {
+            records.sort_by(|a, b| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
         let total_candidates = records.len() as u32;
-        records.truncate(req.limit as usize);
+        records.truncate(limit);
 
         Ok(RecallRawQueryResponse {
             records,
@@ -3087,10 +3207,9 @@ impl CerememoryEngine {
         &self,
         req: EncodeBatchRequest,
     ) -> Result<EncodeBatchResponse, CerememoryError> {
-        const MAX_BATCH_SIZE: usize = 1000;
-        if req.records.len() > MAX_BATCH_SIZE {
+        if req.records.len() > MAX_BATCH_RECORDS {
             return Err(CerememoryError::Validation(format!(
-                "Batch size {} exceeds maximum of {MAX_BATCH_SIZE}",
+                "Batch size {} exceeds maximum of {MAX_BATCH_RECORDS}",
                 req.records.len()
             )));
         }
@@ -3239,6 +3358,15 @@ impl CerememoryEngine {
         req: RecallQueryRequest,
     ) -> Result<RecallQueryResponse, CerememoryError> {
         let _timer = TimerGuard::new("cerememory_recall_duration_seconds");
+        let limit = Self::validate_u32_range(req.limit, 1, MAX_RECALL_LIMIT, "recall.query limit")?;
+        let activation_depth = Self::validate_u32_max(
+            req.activation_depth,
+            MAX_RECALL_ACTIVATION_DEPTH,
+            "recall.query activation_depth",
+        )? as u32;
+        if let Some(ref temporal) = req.cue.temporal {
+            Self::validate_temporal_range(temporal, "recall.query temporal")?;
+        }
         let mode = *self.recall_mode.read().await;
         let recall_mode = req.recall_mode;
         let effective_mode = if mode == RecallMode::Perfect {
@@ -3247,6 +3375,8 @@ impl CerememoryEngine {
             recall_mode
         };
         let (cue_text, cue_embedding) = self.resolve_recall_cues(&req.cue).await?;
+        let recent_only_query =
+            cue_text.is_none() && cue_embedding.is_none() && req.cue.temporal.is_none();
 
         let stores = req.stores.clone().unwrap_or_else(|| {
             vec![
@@ -3267,7 +3397,7 @@ impl CerememoryEngine {
 
         // 1. Tantivy full-text search
         if let Some(ref text) = cue_text {
-            let search_limit = req.limit as usize * 3;
+            let search_limit = limit.saturating_mul(3);
             match self.text_index.search(text, Some(&stores), search_limit) {
                 Ok(hits) => {
                     for hit in hits {
@@ -3281,7 +3411,7 @@ impl CerememoryEngine {
                         let results = dispatch_store!(
                             self,
                             *store_type,
-                            query_text(text, req.limit as usize * 2)
+                            query_text(text, limit.saturating_mul(2))
                         )?;
                         for record in results {
                             text_scores.insert(record.id, record.fidelity.score);
@@ -3293,7 +3423,7 @@ impl CerememoryEngine {
 
         // 2. Vector similarity search
         if let Some(ref embedding) = cue_embedding {
-            if let Ok(hits) = self.vector_index.search(embedding, req.limit as usize * 3) {
+            if let Ok(hits) = self.vector_index.search(embedding, limit.saturating_mul(3)) {
                 for hit in hits {
                     if hit.similarity > 0.0 {
                         vec_scores.insert(hit.record_id, hit.similarity as f64);
@@ -3345,7 +3475,25 @@ impl CerememoryEngine {
         // If no index search was performed (no text or embedding cue),
         // fall back to store-level text search for backward compatibility
         if cue_text.is_none() && cue_embedding.is_none() {
-            // No search cue — candidates will come from temporal or activation only
+            if recent_only_query {
+                for store_type in &stores {
+                    let records = dispatch_store!(self, *store_type, get_all())?;
+                    Self::add_scanned_count(&mut total_records_scanned, records.len());
+                    for record in records {
+                        if !seen_ids.insert(record.id) {
+                            continue;
+                        }
+                        if let Some(min_f) = req.min_fidelity {
+                            if record.fidelity.score < min_f && !req.include_decayed {
+                                fidelity_filtered += 1;
+                                continue;
+                            }
+                        }
+                        let score = record.fidelity.score;
+                        candidates.push((record, score));
+                    }
+                }
+            }
         }
 
         // 4. Temporal range enrichment across all requested stores
@@ -3376,7 +3524,7 @@ impl CerememoryEngine {
 
         // 5. Spreading activation for top candidates
         let mut activated_ids: HashMap<Uuid, f64> = HashMap::new();
-        if req.activation_depth > 0 && !candidates.is_empty() {
+        if !recent_only_query && activation_depth > 0 && !candidates.is_empty() {
             let top_id = candidates
                 .iter()
                 .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
@@ -3385,7 +3533,7 @@ impl CerememoryEngine {
             if let Some(source_id) = top_id {
                 if let Ok(activated) = self
                     .activation
-                    .activate(&source_id, req.activation_depth, 0.05)
+                    .activate(&source_id, activation_depth, 0.05)
                     .await
                 {
                     for act in &activated {
@@ -3445,10 +3593,18 @@ impl CerememoryEngine {
             fidelity_filtered += (before - candidates.len()) as u32;
         }
 
-        // Sort by relevance descending, track pre-truncation count
-        candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        // Sort by relevance descending, except cue-less recall where the user asked for recency.
+        if recent_only_query {
+            candidates.sort_by(|a, b| {
+                b.0.created_at
+                    .cmp(&a.0.created_at)
+                    .then_with(|| b.0.id.cmp(&a.0.id))
+            });
+        } else {
+            candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        }
         let total_candidates = candidates.len() as u32;
-        candidates.truncate(req.limit as usize);
+        candidates.truncate(limit);
 
         // 6. Build response with reconsolidation
         let mut memories = Vec::with_capacity(candidates.len());
@@ -3540,15 +3696,15 @@ impl CerememoryEngine {
         &self,
         req: RecallAssociateRequest,
     ) -> Result<RecallAssociateResponse, CerememoryError> {
-        if req.depth > MAX_RECALL_ASSOCIATE_DEPTH {
+        if req.depth == 0 || req.depth > MAX_RECALL_ASSOCIATE_DEPTH {
             return Err(CerememoryError::Validation(format!(
-                "recall.associate depth {} exceeds maximum of {MAX_RECALL_ASSOCIATE_DEPTH}",
+                "recall.associate depth {} must be between 1 and {MAX_RECALL_ASSOCIATE_DEPTH}",
                 req.depth
             )));
         }
-        if req.limit > MAX_RECALL_ASSOCIATE_LIMIT {
+        if req.limit == 0 || req.limit > MAX_RECALL_ASSOCIATE_LIMIT {
             return Err(CerememoryError::Validation(format!(
-                "recall.associate limit {} exceeds maximum of {MAX_RECALL_ASSOCIATE_LIMIT}",
+                "recall.associate limit {} must be between 1 and {MAX_RECALL_ASSOCIATE_LIMIT}",
                 req.limit
             )));
         }
@@ -3602,6 +3758,8 @@ impl CerememoryEngine {
         &self,
         req: RecallTimelineRequest,
     ) -> Result<RecallTimelineResponse, CerememoryError> {
+        Self::validate_temporal_range(&req.range, "recall.timeline range")?;
+        let mut total_timeline_records = 0u32;
         let records = self
             .episodic
             .query_temporal_range(req.range.start, req.range.end)
@@ -3626,6 +3784,12 @@ impl CerememoryEngine {
                 }
             }
 
+            if total_timeline_records >= MAX_RECALL_LIMIT {
+                return Err(CerememoryError::Validation(format!(
+                    "recall.timeline results exceed maximum of {MAX_RECALL_LIMIT}; use a narrower time range"
+                )));
+            }
+            total_timeline_records += 1;
             let bucket_key = Self::bucket_key(record.created_at, req.granularity);
             bucket_map.entry(bucket_key).or_default().push(record);
         }
@@ -3649,6 +3813,12 @@ impl CerememoryEngine {
                             continue;
                         }
                     }
+                    if total_timeline_records >= MAX_RECALL_LIMIT {
+                        return Err(CerememoryError::Validation(format!(
+                            "recall.timeline results exceed maximum of {MAX_RECALL_LIMIT}; use a narrower time range"
+                        )));
+                    }
+                    total_timeline_records += 1;
                     let bucket_key = Self::bucket_key(record.created_at, req.granularity);
                     bucket_map.entry(bucket_key).or_default().push(record);
                 }
@@ -3781,12 +3951,18 @@ impl CerememoryEngine {
         &self,
         req: RecallGraphRequest,
     ) -> Result<RecallGraphResponse, CerememoryError> {
+        Self::validate_u32_max(req.depth, MAX_RECALL_GRAPH_DEPTH, "recall.graph depth")?;
+        let limit = Self::validate_u32_range(
+            req.limit_nodes,
+            1,
+            MAX_RECALL_GRAPH_NODES,
+            "recall.graph limit_nodes",
+        )?;
         let mut nodes: Vec<GraphNode> = Vec::new();
         let mut edges: Vec<GraphEdge> = Vec::new();
         let mut meta_edges: Vec<MetaEdge> = Vec::new();
         let mut visited: HashSet<Uuid> = HashSet::new();
         let mut queue: std::collections::VecDeque<(Uuid, u32)> = std::collections::VecDeque::new();
-        let limit = req.limit_nodes as usize;
 
         // Start from center_id or all registered records
         if let Some(center) = req.center_id {
@@ -3897,6 +4073,8 @@ impl CerememoryEngine {
         &self,
         req: DreamTickRequest,
     ) -> Result<DreamTickResponse, CerememoryError> {
+        let max_groups =
+            Self::validate_u32_range(req.max_groups, 1, MAX_DREAM_GROUPS, "dream_tick max_groups")?;
         let secrecy_levels = req.secrecy_levels.as_deref();
         let session_filter = req
             .session_id
@@ -3935,7 +4113,6 @@ impl CerememoryEngine {
         let mut episodic_summaries_created = 0u32;
         let mut semantic_nodes_created = 0u32;
         let mut created_ids = Vec::new();
-        let max_groups = req.max_groups as usize;
 
         for group in Self::infer_dream_groups(candidate_records)
             .into_iter()
@@ -4482,6 +4659,7 @@ impl CerememoryEngine {
         &self,
         req: ReviewTickRequest,
     ) -> Result<ReviewTickResponse, CerememoryError> {
+        let limit = Self::validate_u32_range(req.limit, 1, MAX_REVIEW_LIMIT, "review_tick limit")?;
         let now = req.now.unwrap_or_else(Utc::now);
         let stores = req.stores.as_deref().unwrap_or(&ALL_STORES);
         let mut records_scanned = 0u32;
@@ -4510,7 +4688,7 @@ impl CerememoryEngine {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.record_id.cmp(&b.record_id))
         });
-        candidates.truncate(req.limit as usize);
+        candidates.truncate(limit);
 
         let mut marked = 0u32;
         let mut marked_ids = Vec::new();
@@ -4915,19 +5093,40 @@ impl CerememoryEngine {
         let bundle = cerememory_archive::import_bundle_with_key(&data, decryption_key.as_ref())?;
         let imported = match req.strategy {
             ImportStrategy::Merge => {
-                let imported_curated = self
-                    .import_records_with_conflict_resolution(
-                        bundle.records,
-                        req.conflict_resolution,
-                    )
-                    .await?;
-                let imported_raw = self
-                    .import_raw_records_with_conflict_resolution(
-                        bundle.raw_records,
-                        req.conflict_resolution,
-                    )
-                    .await?;
-                imported_curated + imported_raw
+                let snapshot = self.collect_records_for_stores(None).await?;
+                let raw_snapshot = self.collect_all_raw_journal_records().await?;
+                match async {
+                    let imported_curated = self
+                        .import_records_with_conflict_resolution(
+                            bundle.records,
+                            req.conflict_resolution,
+                        )
+                        .await?;
+                    let imported_raw = self
+                        .import_raw_records_with_conflict_resolution(
+                            bundle.raw_records,
+                            req.conflict_resolution,
+                        )
+                        .await?;
+                    Ok::<u32, CerememoryError>(imported_curated + imported_raw)
+                }
+                .await
+                {
+                    Ok(imported) => imported,
+                    Err(err) => {
+                        if let Err(restore_err) = self.restore_records(&snapshot).await {
+                            return Err(CerememoryError::ImportConflict(format!(
+                                "Merge import failed: {err}. Rollback failed: {restore_err}"
+                            )));
+                        }
+                        if let Err(restore_err) = self.restore_raw_journal(&raw_snapshot).await {
+                            return Err(CerememoryError::ImportConflict(format!(
+                                "Merge import failed: {err}. Raw rollback failed: {restore_err}"
+                            )));
+                        }
+                        return Err(err);
+                    }
+                }
             }
             ImportStrategy::Replace => {
                 let snapshot = self.collect_records_for_stores(None).await?;
@@ -5171,6 +5370,7 @@ impl CerememoryEngine {
         &self,
         req: ReviewQueueRequest,
     ) -> Result<ReviewQueueResponse, CerememoryError> {
+        let limit = Self::validate_u32_range(req.limit, 1, MAX_REVIEW_LIMIT, "review_queue limit")?;
         let now = req.now.unwrap_or_else(Utc::now);
         let stores = req.stores.as_deref().unwrap_or(&ALL_STORES);
         let mut records_scanned = 0u32;
@@ -5210,7 +5410,7 @@ impl CerememoryEngine {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.record_id.cmp(&b.record_id))
         });
-        candidates.truncate(req.limit as usize);
+        candidates.truncate(limit);
 
         Ok(ReviewQueueResponse {
             candidates,
@@ -6064,6 +6264,142 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn encode_batch_store_raw_rejects_excessive_batches() {
+        let engine = make_engine().await;
+        let records = (0..=MAX_BATCH_RECORDS)
+            .map(|idx| {
+                raw_text_store_req(
+                    "sess-large-raw",
+                    &format!("raw batch item {idx}"),
+                    RawVisibility::Normal,
+                    SecrecyLevel::Public,
+                )
+            })
+            .collect();
+
+        let err = engine
+            .encode_batch_store_raw(EncodeBatchStoreRawRequest {
+                header: None,
+                records,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CerememoryError::Validation(message) if message.contains("Raw batch size")
+        ));
+        assert_eq!(engine.raw_journal_count().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn encode_batch_store_raw_validates_all_records_before_append() {
+        let engine = make_engine().await;
+        let mut invalid = raw_text_store_req(
+            "sess-atomic-raw",
+            "will be blanked",
+            RawVisibility::Normal,
+            SecrecyLevel::Public,
+        );
+        invalid.content.blocks[0].data = b"   ".to_vec();
+
+        let err = engine
+            .encode_batch_store_raw(EncodeBatchStoreRawRequest {
+                header: None,
+                records: vec![
+                    raw_text_store_req(
+                        "sess-atomic-raw",
+                        "valid before invalid",
+                        RawVisibility::Normal,
+                        SecrecyLevel::Public,
+                    ),
+                    invalid,
+                ],
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CerememoryError::Validation(message) if message.contains("Text content")
+        ));
+        assert_eq!(engine.raw_journal_count().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn recall_raw_rejects_zero_and_excessive_limit() {
+        let engine = make_engine().await;
+        let zero_err = engine
+            .recall_raw_query(RecallRawQueryRequest {
+                header: None,
+                session_id: None,
+                query: None,
+                temporal: None,
+                limit: 0,
+                include_private_scratch: false,
+                include_sealed: false,
+                secrecy_levels: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            zero_err,
+            CerememoryError::Validation(message) if message.contains("recall.raw limit")
+        ));
+
+        let err = engine
+            .recall_raw_query(RecallRawQueryRequest {
+                header: None,
+                session_id: None,
+                query: None,
+                temporal: None,
+                limit: MAX_RECALL_LIMIT + 1,
+                include_private_scratch: false,
+                include_sealed: false,
+                secrecy_levels: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CerememoryError::Validation(message) if message.contains("recall.raw limit")
+        ));
+    }
+
+    #[tokio::test]
+    async fn recall_raw_without_filters_returns_recent_records() {
+        let engine = make_engine().await;
+        let now = Utc::now();
+
+        let mut old = raw_text_record("sess-recent-raw", "older raw");
+        old.created_at = now - chrono::Duration::minutes(10);
+        old.updated_at = old.created_at;
+        engine.append_raw_journal(old).await.unwrap();
+
+        let mut recent = raw_text_record("sess-recent-raw", "newer raw");
+        recent.created_at = now;
+        recent.updated_at = now;
+        engine.append_raw_journal(recent.clone()).await.unwrap();
+
+        let recalled = engine
+            .recall_raw_query(RecallRawQueryRequest {
+                header: None,
+                session_id: None,
+                query: Some("   ".to_string()),
+                temporal: None,
+                limit: 1,
+                include_private_scratch: false,
+                include_sealed: false,
+                secrecy_levels: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(recalled.total_candidates, 2);
+        assert_eq!(recalled.records.len(), 1);
+        assert_eq!(recalled.records[0].id, recent.id);
+        assert_eq!(recalled.records[0].text_content(), Some("newer raw"));
+    }
+
+    #[tokio::test]
     async fn raw_journal_does_not_leak_into_normal_recall() {
         let engine = make_engine().await;
         engine
@@ -6096,6 +6432,31 @@ mod tests {
 
         assert_eq!(response.total_candidates, 0);
         assert!(response.memories.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dream_tick_rejects_out_of_range_max_groups() {
+        let engine = make_engine().await;
+
+        for max_groups in [0, MAX_DREAM_GROUPS + 1] {
+            let err = engine
+                .lifecycle_dream_tick(DreamTickRequest {
+                    header: None,
+                    session_id: None,
+                    dry_run: true,
+                    max_groups,
+                    include_private_scratch: false,
+                    include_sealed: false,
+                    promote_semantic: true,
+                    secrecy_levels: None,
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                CerememoryError::Validation(message) if message.contains("max_groups")
+            ));
+        }
     }
 
     #[tokio::test]
@@ -6930,6 +7291,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recall_query_without_cue_returns_recent_memories() {
+        let engine = make_engine().await;
+        let now = Utc::now();
+
+        let mut old = MemoryRecord::new_text(StoreType::Episodic, "older memory");
+        old.created_at = now - chrono::Duration::minutes(10);
+        old.updated_at = old.created_at;
+        old.last_accessed_at = old.created_at;
+        engine.episodic.store(old.clone()).await.unwrap();
+
+        let mut recent = MemoryRecord::new_text(StoreType::Episodic, "newer memory");
+        recent.created_at = now;
+        recent.updated_at = now;
+        recent.last_accessed_at = now;
+        engine.episodic.store(recent.clone()).await.unwrap();
+
+        let resp = engine
+            .recall_query(RecallQueryRequest {
+                header: None,
+                cue: RecallCue::default(),
+                stores: Some(vec![StoreType::Episodic]),
+                limit: 1,
+                min_fidelity: None,
+                include_decayed: false,
+                reconsolidate: false,
+                activation_depth: DEFAULT_ACTIVATION_DEPTH,
+                recall_mode: RecallMode::Perfect,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(resp.total_candidates, 2);
+        assert_eq!(resp.memories.len(), 1);
+        assert_eq!(resp.memories[0].record.id, recent.id);
+        assert_eq!(resp.memories[0].record.text_content(), Some("newer memory"));
+        let metadata = resp.query_metadata.unwrap();
+        assert_eq!(metadata.total_records_scanned, 2);
+    }
+
+    #[tokio::test]
+    async fn recall_query_rejects_excessive_limit_and_depth() {
+        let engine = make_engine().await;
+
+        let zero_limit_err = engine
+            .recall_query(RecallQueryRequest {
+                header: None,
+                cue: RecallCue::default(),
+                stores: None,
+                limit: 0,
+                min_fidelity: None,
+                include_decayed: false,
+                reconsolidate: false,
+                activation_depth: 0,
+                recall_mode: RecallMode::Perfect,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            zero_limit_err,
+            CerememoryError::Validation(message) if message.contains("recall.query limit")
+        ));
+
+        let limit_err = engine
+            .recall_query(RecallQueryRequest {
+                header: None,
+                cue: RecallCue::default(),
+                stores: None,
+                limit: MAX_RECALL_LIMIT + 1,
+                min_fidelity: None,
+                include_decayed: false,
+                reconsolidate: false,
+                activation_depth: 0,
+                recall_mode: RecallMode::Perfect,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            limit_err,
+            CerememoryError::Validation(message) if message.contains("recall.query limit")
+        ));
+
+        let depth_err = engine
+            .recall_query(RecallQueryRequest {
+                header: None,
+                cue: RecallCue::default(),
+                stores: None,
+                limit: 10,
+                min_fidelity: None,
+                include_decayed: false,
+                reconsolidate: false,
+                activation_depth: MAX_RECALL_ACTIVATION_DEPTH + 1,
+                recall_mode: RecallMode::Perfect,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            depth_err,
+            CerememoryError::Validation(message) if message.contains("activation_depth")
+        ));
+    }
+
+    #[tokio::test]
     async fn temporal_query_filters_activation_results_across_stores() {
         let engine = make_engine().await;
 
@@ -7083,6 +7546,21 @@ mod tests {
             matches!(depth_err, CerememoryError::Validation(message) if message.contains("depth"))
         );
 
+        let zero_depth_err = engine
+            .recall_associate(RecallAssociateRequest {
+                header: None,
+                record_id: resp.record_id,
+                association_types: None,
+                depth: 0,
+                min_weight: 0.1,
+                limit: 10,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(zero_depth_err, CerememoryError::Validation(message) if message.contains("depth"))
+        );
+
         let limit_err = engine
             .recall_associate(RecallAssociateRequest {
                 header: None,
@@ -7096,6 +7574,21 @@ mod tests {
             .unwrap_err();
         assert!(
             matches!(limit_err, CerememoryError::Validation(message) if message.contains("limit"))
+        );
+
+        let zero_limit_err = engine
+            .recall_associate(RecallAssociateRequest {
+                header: None,
+                record_id: resp.record_id,
+                association_types: None,
+                depth: 1,
+                min_weight: 0.1,
+                limit: 0,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(zero_limit_err, CerememoryError::Validation(message) if message.contains("limit"))
         );
     }
 
@@ -7641,6 +8134,43 @@ mod tests {
             .unwrap();
         assert_eq!(record.review.status, ReviewStatus::NeedsEvidence);
         assert_eq!(record.review.review_count, 1);
+    }
+
+    #[tokio::test]
+    async fn review_operations_reject_out_of_range_limits() {
+        let engine = make_engine().await;
+
+        let tick_err = engine
+            .lifecycle_review_tick(ReviewTickRequest {
+                header: None,
+                stores: None,
+                now: None,
+                limit: 0,
+                dry_run: true,
+                include_pinned: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            tick_err,
+            CerememoryError::Validation(message) if message.contains("review_tick limit")
+        ));
+
+        let queue_err = engine
+            .introspect_review_queue(ReviewQueueRequest {
+                header: None,
+                stores: None,
+                now: None,
+                limit: MAX_REVIEW_LIMIT + 1,
+                include_pinned: false,
+                statuses: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            queue_err,
+            CerememoryError::Validation(message) if message.contains("review_queue limit")
+        ));
     }
 
     #[tokio::test]
@@ -9407,6 +9937,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timeline_rejects_reversed_range() {
+        let engine = make_engine().await;
+        let now = Utc::now();
+        let err = engine
+            .recall_timeline(RecallTimelineRequest {
+                header: None,
+                range: TemporalRange {
+                    start: now,
+                    end: now - chrono::Duration::minutes(1),
+                },
+                granularity: TimeGranularity::Minute,
+                min_fidelity: None,
+                emotion_filter: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CerememoryError::Validation(message) if message.contains("recall.timeline range")
+        ));
+    }
+
+    #[tokio::test]
     async fn timeline_min_fidelity_filter() {
         let engine = make_engine().await;
         engine
@@ -9634,6 +10187,59 @@ mod tests {
         // Depth 0 = only the center node, no traversal
         assert_eq!(resp.nodes.len(), 1);
         assert!(resp.edges.is_empty());
+    }
+
+    #[tokio::test]
+    async fn graph_rejects_excessive_depth_and_limit() {
+        let engine = make_engine().await;
+
+        let depth_err = engine
+            .recall_graph(RecallGraphRequest {
+                header: None,
+                center_id: None,
+                depth: MAX_RECALL_GRAPH_DEPTH + 1,
+                edge_types: None,
+                include_meta: false,
+                limit_nodes: 10,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            depth_err,
+            CerememoryError::Validation(message) if message.contains("recall.graph depth")
+        ));
+
+        let limit_err = engine
+            .recall_graph(RecallGraphRequest {
+                header: None,
+                center_id: None,
+                depth: 1,
+                edge_types: None,
+                include_meta: false,
+                limit_nodes: MAX_RECALL_GRAPH_NODES + 1,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            limit_err,
+            CerememoryError::Validation(message) if message.contains("limit_nodes")
+        ));
+
+        let zero_limit_err = engine
+            .recall_graph(RecallGraphRequest {
+                header: None,
+                center_id: None,
+                depth: 1,
+                edge_types: None,
+                include_meta: false,
+                limit_nodes: 0,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            zero_limit_err,
+            CerememoryError::Validation(message) if message.contains("limit_nodes")
+        ));
     }
 
     // ─── introspect.decay_forecast tests ─────────────────────────────

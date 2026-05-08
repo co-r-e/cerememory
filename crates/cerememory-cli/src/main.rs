@@ -141,7 +141,7 @@ enum Commands {
         query: String,
 
         /// Maximum results
-        #[arg(long, default_value = "10")]
+        #[arg(long, default_value = "10", value_parser = parse_recall_limit)]
         limit: u32,
 
         /// Recall mode (human or perfect)
@@ -159,7 +159,7 @@ enum Commands {
         session_id: Option<String>,
 
         /// Maximum results
-        #[arg(long, default_value = "10")]
+        #[arg(long, default_value = "10", value_parser = parse_recall_limit)]
         limit: u32,
 
         /// Include private scratch
@@ -329,6 +329,10 @@ enum Commands {
         #[arg(long)]
         encrypt: bool,
 
+        /// Overwrite the output file if it already exists.
+        #[arg(long)]
+        overwrite: bool,
+
         /// Passphrase for archive encryption.
         #[arg(long)]
         encryption_key: Option<String>,
@@ -433,6 +437,18 @@ fn parse_recall_mode(value: &str) -> Result<RecallMode, String> {
             "Invalid recall mode '{other}'. Valid options: human, perfect"
         )),
     }
+}
+
+fn parse_recall_limit(value: &str) -> Result<u32, String> {
+    let parsed = value
+        .parse::<u32>()
+        .map_err(|err| format!("expected a non-negative integer: {err}"))?;
+    if parsed == 0 || parsed > MAX_RECALL_LIMIT {
+        return Err(format!(
+            "limit must be between 1 and {MAX_RECALL_LIMIT}; use a narrower query or page requests"
+        ));
+    }
+    Ok(parsed)
 }
 
 fn parse_review_outcome(value: &str) -> Result<ReviewOutcome> {
@@ -579,6 +595,29 @@ fn read_secret_from_stdin(label: &str) -> Result<String> {
         anyhow::bail!("{label} must not be empty");
     }
     Ok(secret)
+}
+
+fn write_archive_file(path: &str, bytes: &[u8], overwrite: bool) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if overwrite {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+
+    let mut file = options.open(path).map_err(|err| {
+        if !overwrite && err.kind() == std::io::ErrorKind::AlreadyExists {
+            anyhow::anyhow!(
+                "Refusing to overwrite existing archive file '{path}'. Choose a new --output path or pass --overwrite."
+            )
+        } else {
+            anyhow::anyhow!("Failed to create archive file '{path}': {err}")
+        }
+    })?;
+    file.write_all(bytes)
+        .with_context(|| format!("Failed to write archive file '{path}'"))?;
+    Ok(())
 }
 
 fn bind_address_is_loopback(bind_address: &str) -> bool {
@@ -1544,6 +1583,7 @@ async fn main() -> Result<()> {
             stores,
             include_raw_journal,
             encrypt,
+            overwrite,
             encryption_key,
             encryption_key_stdin,
         } => {
@@ -1571,7 +1611,7 @@ async fn main() -> Result<()> {
             };
             let (bytes, resp) = engine.lifecycle_export(req).await?;
 
-            std::fs::write(&output, &bytes).context("Failed to write archive file")?;
+            write_archive_file(&output, &bytes, overwrite)?;
             println!(
                 "Exported {} records to {output} ({} bytes, archive_id={}, checksum={})",
                 resp.record_count,
@@ -1596,6 +1636,20 @@ async fn main() -> Result<()> {
             } else {
                 decryption_key
             };
+            let max_archive_size = if decryption_key.is_some() {
+                cerememory_archive::MAX_ENCRYPTED_ARCHIVE_SIZE
+            } else {
+                cerememory_archive::MAX_ARCHIVE_SIZE
+            };
+            let archive_metadata =
+                std::fs::metadata(&path).context("Failed to inspect archive file")?;
+            if archive_metadata.len() > max_archive_size as u64 {
+                anyhow::bail!(
+                    "Archive file is too large: {} bytes (max {}). Refusing to read it into memory.",
+                    archive_metadata.len(),
+                    max_archive_size
+                );
+            }
             let bytes = std::fs::read(&path).context("Failed to read archive file")?;
             let archive_id = std::path::Path::new(&path)
                 .file_name()
@@ -1728,6 +1782,36 @@ mod tests {
         );
 
         assert_eq!(err.to_string(), "Storage error: disk is full");
+    }
+
+    #[test]
+    fn recall_limit_parser_rejects_values_above_transport_budget() {
+        assert!(parse_recall_limit("0").is_err());
+        assert_eq!(
+            parse_recall_limit(&MAX_RECALL_LIMIT.to_string()).unwrap(),
+            MAX_RECALL_LIMIT
+        );
+        let err = parse_recall_limit(&(MAX_RECALL_LIMIT + 1).to_string()).unwrap_err();
+        assert!(err.contains("limit must be between"));
+    }
+
+    #[test]
+    fn write_archive_file_refuses_overwrite_without_flag() {
+        let dir = std::env::temp_dir().join(format!("cerememory-cli-export-{}", Uuid::now_v7()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("backup.cma");
+        let path_str = path.to_string_lossy().to_string();
+
+        write_archive_file(&path_str, b"first", false).unwrap();
+        let err = write_archive_file(&path_str, b"second", false).unwrap_err();
+        assert!(err.to_string().contains("Refusing to overwrite"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+
+        write_archive_file(&path_str, b"second", true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir(dir);
     }
 
     #[test]

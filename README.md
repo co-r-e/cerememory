@@ -95,9 +95,9 @@ Once connected, the client can use the core memory tools plus raw/dream workflow
 | `store` | Save a new memory |
 | `store_raw` | Preserve a verbatim raw journal entry |
 | `update` | Edit an existing memory by UUID |
-| `batch_store` | Save multiple memories at once |
-| `batch_store_raw` | Preserve multiple raw journal entries at once |
-| `recall` | Search memories by query (or list recent if omitted) |
+| `batch_store` | Save up to 1000 memories at once |
+| `batch_store_raw` | Preserve up to 1000 raw journal entries at once |
+| `recall` | Search memories by query (or list the most recent memories if omitted) |
 | `recall_raw` | Explicit forensic recall over preserved raw journal entries |
 | `timeline` | Browse memories by time period |
 | `associate` | Find connected memories via spreading activation |
@@ -321,8 +321,8 @@ Cerememory is designed with security as a default:
 - **Bearer token authentication**: Optional API key auth with constant-time comparison. Keys are wrapped in `SecretString` at runtime to prevent accidental logging.
 - **Optional store encryption**: When `security.store_encryption_passphrase` is set, newly written persistent redb payloads are encrypted with ChaCha20-Poly1305 using an Argon2id-derived key. This covers raw journal, episodic, semantic, procedural, emotional, and vector payloads. Run `cerememory migrate-store-encryption --confirm` to rewrite existing plaintext payloads with the configured key. Persistent full-text indexes are disabled by default when store encryption is enabled; set `security.persist_search_indexes = true` only if searchable derived text on disk is acceptable.
 - **Tamper-evident audit log**: Server-backed engines write a plaintext JSONL hash chain at `data_dir/audit.jsonl` by default. `cerememory audit-verify` checks sequence numbers, previous hashes, and entry hashes; persist the reported head hash externally if truncation detection is required.
-- **Encrypted exports**: CMA archives support ChaCha20-Poly1305 AEAD encryption with Argon2id key derivation. Derived keys are zeroized after use.
-- **Request size limits**: HTTP API routes accept request bodies up to 64 MB to support archive import/export workflows. Batch operations are capped at 1000 records. Image/audio recall cues are additionally validated against modality size limits.
+- **Encrypted exports**: CMA archives support ChaCha20-Poly1305 AEAD encryption with Argon2id key derivation. Derived keys are zeroized after use. CLI exports refuse to overwrite an existing archive unless `--overwrite` is explicit.
+- **Request size limits**: HTTP API routes accept request bodies up to 64 MB to support archive import/export workflows. Batch operations are capped at 1000 records, recall/review result limits and dream groups are capped, and graph/activation depth is bounded. Image/audio recall cues are additionally validated against modality size limits.
 - **Sanitized error responses**: Internal storage paths and details are never exposed to clients. 503 responses include `Retry-After` headers.
 
 For HTTP TLS, use a reverse proxy (nginx, caddy) in front of the HTTP server. gRPC supports native TLS via cert/key configuration.

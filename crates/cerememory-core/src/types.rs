@@ -440,9 +440,39 @@ fn validate_optional_confidence(
 }
 
 fn validate_unit_interval(value: f64, label: &str) -> Result<(), crate::error::CerememoryError> {
-    if !(0.0..=1.0).contains(&value) || value.is_nan() {
+    validate_finite_range(value, label, 0.0, 1.0)
+}
+
+fn validate_finite_range(
+    value: f64,
+    label: &str,
+    min: f64,
+    max: f64,
+) -> Result<(), crate::error::CerememoryError> {
+    if !value.is_finite() || value < min || value > max {
         return Err(crate::error::CerememoryError::Validation(format!(
-            "{label} must be in [0.0, 1.0]"
+            "{label} must be in [{min}, {max}]"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_finite_nonnegative(
+    value: f64,
+    label: &str,
+) -> Result<(), crate::error::CerememoryError> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(crate::error::CerememoryError::Validation(format!(
+            "{label} must be finite and non-negative"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_finite_positive(value: f64, label: &str) -> Result<(), crate::error::CerememoryError> {
+    if !value.is_finite() || value <= 0.0 {
+        return Err(crate::error::CerememoryError::Validation(format!(
+            "{label} must be finite and greater than 0"
         )));
     }
     Ok(())
@@ -679,6 +709,22 @@ impl MemoryRecord {
         )
     }
 
+    fn validate_emotion_vector(
+        emotion: &EmotionVector,
+    ) -> Result<(), crate::error::CerememoryError> {
+        validate_unit_interval(emotion.joy, "EmotionVector joy")?;
+        validate_unit_interval(emotion.trust, "EmotionVector trust")?;
+        validate_unit_interval(emotion.fear, "EmotionVector fear")?;
+        validate_unit_interval(emotion.surprise, "EmotionVector surprise")?;
+        validate_unit_interval(emotion.sadness, "EmotionVector sadness")?;
+        validate_unit_interval(emotion.disgust, "EmotionVector disgust")?;
+        validate_unit_interval(emotion.anger, "EmotionVector anger")?;
+        validate_unit_interval(emotion.anticipation, "EmotionVector anticipation")?;
+        validate_unit_interval(emotion.intensity, "EmotionVector intensity")?;
+        validate_finite_range(emotion.valence, "EmotionVector valence", -1.0, 1.0)?;
+        Ok(())
+    }
+
     /// Create a new text-only memory record with sensible defaults.
     pub fn new_text(store: StoreType, text: impl Into<String>) -> Self {
         Self::new_single_block(
@@ -699,30 +745,29 @@ impl MemoryRecord {
                 "Record must have at least one content block".to_string(),
             ));
         }
-        if self.fidelity.score < 0.0 || self.fidelity.score > 1.0 {
-            return Err(crate::error::CerememoryError::Validation(format!(
-                "Fidelity score {} out of range [0.0, 1.0]",
-                self.fidelity.score
-            )));
-        }
-        if self.fidelity.noise_level < 0.0 || self.fidelity.noise_level > 1.0 {
-            return Err(crate::error::CerememoryError::Validation(format!(
-                "Noise level {} out of range [0.0, 1.0]",
-                self.fidelity.noise_level
-            )));
-        }
+        validate_unit_interval(self.fidelity.score, "Fidelity score")?;
+        validate_unit_interval(self.fidelity.noise_level, "Noise level")?;
+        validate_finite_nonnegative(self.fidelity.decay_rate, "Fidelity decay_rate")?;
+        validate_finite_nonnegative(self.fidelity.emotional_anchor, "Fidelity emotional_anchor")?;
+        validate_finite_positive(self.fidelity.stability, "Fidelity stability")?;
+        Self::validate_emotion_vector(&self.emotion)?;
         for assoc in &self.associations {
-            if assoc.weight < 0.0 || assoc.weight > 1.0 {
-                return Err(crate::error::CerememoryError::Validation(format!(
-                    "Association weight {} out of range [0.0, 1.0]",
-                    assoc.weight
-                )));
-            }
+            validate_unit_interval(assoc.weight, "Association weight")?;
         }
         self.meta.validate()?;
         self.review.validate()?;
         // Modality-specific size limits and embedding validation
         for block in &self.content.blocks {
+            if block.format.trim().is_empty() {
+                return Err(crate::error::CerememoryError::Validation(
+                    "Content block format must not be empty".to_string(),
+                ));
+            }
+            if block.data.is_empty() {
+                return Err(crate::error::CerememoryError::Validation(
+                    "Content block data must not be empty".to_string(),
+                ));
+            }
             let limit = match block.modality {
                 Modality::Text => MAX_TEXT_SIZE,
                 Modality::Image => MAX_IMAGE_SIZE,
@@ -738,10 +783,17 @@ impl MemoryRecord {
                     limit,
                 });
             }
-            if block.modality == Modality::Text && std::str::from_utf8(&block.data).is_err() {
-                return Err(crate::error::CerememoryError::Validation(
-                    "Text content must be valid UTF-8".to_string(),
-                ));
+            if block.modality == Modality::Text {
+                let text = std::str::from_utf8(&block.data).map_err(|_| {
+                    crate::error::CerememoryError::Validation(
+                        "Text content must be valid UTF-8".to_string(),
+                    )
+                })?;
+                if text.trim().is_empty() {
+                    return Err(crate::error::CerememoryError::Validation(
+                        "Text content must not be empty or whitespace-only".to_string(),
+                    ));
+                }
             }
             if block.modality == Modality::Structured {
                 serde_json::from_slice::<serde_json::Value>(&block.data).map_err(|e| {
@@ -946,6 +998,14 @@ mod tests {
         let mut record = MemoryRecord::new_text(StoreType::Episodic, "test");
         record.fidelity.score = 1.5;
         assert!(record.validate().is_err());
+
+        let mut record = MemoryRecord::new_text(StoreType::Episodic, "test");
+        record.fidelity.score = f64::NAN;
+        assert!(record.validate().is_err());
+
+        let mut record = MemoryRecord::new_text(StoreType::Episodic, "test");
+        record.fidelity.stability = 0.0;
+        assert!(record.validate().is_err());
     }
 
     #[test]
@@ -958,6 +1018,45 @@ mod tests {
             created_at: Utc::now(),
             last_co_activation: Utc::now(),
         });
+        assert!(record.validate().is_err());
+
+        let mut record = MemoryRecord::new_text(StoreType::Episodic, "test");
+        record.associations.push(Association {
+            target_id: Uuid::now_v7(),
+            association_type: AssociationType::Temporal,
+            weight: f64::NAN,
+            created_at: Utc::now(),
+            last_co_activation: Utc::now(),
+        });
+        assert!(record.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_empty_content_blocks() {
+        let mut record = MemoryRecord::new_text(StoreType::Episodic, "   ");
+        let err = record.validate().unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::CerememoryError::Validation(msg) if msg.contains("Text content")
+        ));
+
+        record = MemoryRecord::new_text(StoreType::Episodic, "valid");
+        record.content.blocks[0].format.clear();
+        let err = record.validate().unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::CerememoryError::Validation(msg) if msg.contains("format")
+        ));
+    }
+
+    #[test]
+    fn validate_rejects_bad_emotion_vector() {
+        let mut record = MemoryRecord::new_text(StoreType::Emotional, "emotion bounds");
+        record.emotion.intensity = 1.5;
+        assert!(record.validate().is_err());
+
+        let mut record = MemoryRecord::new_text(StoreType::Emotional, "emotion bounds");
+        record.emotion.valence = -1.5;
         assert!(record.validate().is_err());
     }
 

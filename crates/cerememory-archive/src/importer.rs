@@ -14,7 +14,7 @@ use crate::format::{
 use crate::hex_lower;
 
 /// Maximum archive size: 512 MB.
-const MAX_ARCHIVE_SIZE: usize = 512 * 1024 * 1024;
+pub const MAX_ARCHIVE_SIZE: usize = 512 * 1024 * 1024;
 
 /// Import memory records from a reader in CMA JSON Lines format (streaming).
 ///

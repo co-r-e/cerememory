@@ -17,6 +17,8 @@ use chacha20poly1305::{
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
+pub const ENCRYPTED_OVERHEAD_BYTES: usize = 16 + 12 + 16; // salt + nonce + Poly1305 tag
+
 /// Derive a 32-byte encryption key from a passphrase using Argon2id.
 ///
 /// Uses Argon2id with 64 MiB memory, 3 iterations, and 1 lane for

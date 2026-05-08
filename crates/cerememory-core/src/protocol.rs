@@ -228,10 +228,26 @@ pub struct RecallQueryRequest {
 
 /// Default recall query limit.
 pub const DEFAULT_RECALL_LIMIT: u32 = 10;
+/// Maximum accepted recall result limit for public transports.
+pub const MAX_RECALL_LIMIT: u32 = 1000;
 /// Default reconsolidate flag for recall queries.
 pub const DEFAULT_RECONSOLIDATE: bool = true;
 /// Default activation depth for spreading activation.
 pub const DEFAULT_ACTIVATION_DEPTH: u32 = 2;
+/// Maximum accepted spreading activation depth.
+pub const MAX_RECALL_ACTIVATION_DEPTH: u32 = 8;
+/// Maximum accepted association recall result limit.
+pub const MAX_RECALL_ASSOCIATE_LIMIT: u32 = 256;
+/// Maximum accepted graph traversal depth.
+pub const MAX_RECALL_GRAPH_DEPTH: u32 = 8;
+/// Maximum accepted graph node limit.
+pub const MAX_RECALL_GRAPH_NODES: u32 = 1000;
+/// Maximum records accepted by encode batch operations.
+pub const MAX_BATCH_RECORDS: usize = 1000;
+/// Maximum raw journal groups processed by a single dream tick.
+pub const MAX_DREAM_GROUPS: u32 = 1000;
+/// Maximum freshness review candidates returned by review operations.
+pub const MAX_REVIEW_LIMIT: u32 = 1000;
 
 fn default_recall_limit() -> u32 {
     DEFAULT_RECALL_LIMIT
