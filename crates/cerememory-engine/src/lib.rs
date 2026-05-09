@@ -3474,24 +3474,22 @@ impl CerememoryEngine {
 
         // If no index search was performed (no text or embedding cue),
         // fall back to store-level text search for backward compatibility
-        if cue_text.is_none() && cue_embedding.is_none() {
-            if recent_only_query {
-                for store_type in &stores {
-                    let records = dispatch_store!(self, *store_type, get_all())?;
-                    Self::add_scanned_count(&mut total_records_scanned, records.len());
-                    for record in records {
-                        if !seen_ids.insert(record.id) {
+        if cue_text.is_none() && cue_embedding.is_none() && recent_only_query {
+            for store_type in &stores {
+                let records = dispatch_store!(self, *store_type, get_all())?;
+                Self::add_scanned_count(&mut total_records_scanned, records.len());
+                for record in records {
+                    if !seen_ids.insert(record.id) {
+                        continue;
+                    }
+                    if let Some(min_f) = req.min_fidelity {
+                        if record.fidelity.score < min_f && !req.include_decayed {
+                            fidelity_filtered += 1;
                             continue;
                         }
-                        if let Some(min_f) = req.min_fidelity {
-                            if record.fidelity.score < min_f && !req.include_decayed {
-                                fidelity_filtered += 1;
-                                continue;
-                            }
-                        }
-                        let score = record.fidelity.score;
-                        candidates.push((record, score));
                     }
+                    let score = record.fidelity.score;
+                    candidates.push((record, score));
                 }
             }
         }
