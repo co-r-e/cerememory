@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.9] - 2026-05-10
+
 ### Added
 
 #### Adaptive Review and Freshness
@@ -16,6 +18,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added ADR-011 for the non-agentic review/freshness boundary
 
 ### Changed
+
+#### Security and UX Guardrails
+- Rejected plaintext HTTP API binds on non-loopback addresses even when authentication is enabled, directing network use through TLS termination or gRPC TLS
+- Disabled wildcard CORS when HTTP authentication is inactive and made startup errors explain the unsafe configuration
+- Rejected non-loopback plaintext HTTP upstreams for MCP proxy and recorder traffic, removed redirect following for sensitive HTTP clients, and rejected MCP server URLs containing userinfo, query strings, or fragments
+- Made MCP and CLI limits explicit for recall, raw recall, association, dream tick, batch store, and review operations instead of silently clamping surprising values
+- Made MCP export exclude raw journal records by default; raw journal export now requires explicit encrypted export
+- Made CLI archive export refuse overwrites unless `--overwrite` is passed and reject oversized archive imports before reading them into memory
+
+#### Recorder Hardening
+- Hardened recorder hook installation with trusted absolute recorder binary paths, symlink refusal, and atomic hook file replacement
+- Added bounded line reads for recorder ingest so oversized events fail before unbounded allocation
+- Rejected symlinked spool batch files before reading and expanded recorder redaction coverage for environment-style secrets and database URLs
 
 #### CI and Documentation
 - Freed disk space in feature-matrix CI runners before heavy Rust feature checks

@@ -434,7 +434,7 @@ checksum = "4f4c707c6a209cbe82d10abd08e1ea8995e9ea937d2550646e02798948992be0"
 
 [[package]]
 name = "cerememory-adapter-claude"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "cerememory-adapter-common",
  "cerememory-core",
@@ -450,7 +450,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-adapter-common"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "cerememory-core",
  "reqwest",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-adapter-gemini"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "base64",
  "cerememory-adapter-common",
@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-adapter-openai"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "base64",
  "cerememory-adapter-common",
@@ -493,7 +493,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-archive"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "argon2",
  "cerememory-core",
@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-association"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "cerememory-core",
  "chrono",
@@ -526,7 +526,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-cli"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "anyhow",
  "axum",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-config"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "cerememory-core",
  "cerememory-engine",
@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-core"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "chacha20poly1305",
  "chrono",
@@ -585,7 +585,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-decay"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "cerememory-core",
  "chrono",
@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-engine"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "cerememory-archive",
  "cerememory-association",
@@ -629,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-evolution"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "cerememory-core",
  "chrono",
@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-index"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "cerememory-core",
  "cerememory-store-common",
@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-recorder"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "anyhow",
  "cerememory-core",
@@ -715,7 +715,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-store-common"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "argon2",
  "cerememory-core",
@@ -731,7 +731,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-store-emotional"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "cerememory-core",
  "cerememory-store-common",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-store-episodic"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "cerememory-core",
  "cerememory-store-common",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-store-procedural"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "cerememory-core",
  "cerememory-store-common",
@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-store-raw"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "cerememory-core",
  "cerememory-store-common",
@@ -798,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-store-semantic"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "cerememory-core",
  "cerememory-store-common",
@@ -815,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-store-working"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "cerememory-core",
  "chrono",
@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-transport-grpc"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "cerememory-core",
  "cerememory-engine",
@@ -847,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-transport-http"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "axum",
  "axum-extra",
@@ -870,7 +870,7 @@ dependencies = [
 
 [[package]]
 name = "cerememory-transport-mcp"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "anyhow",
  "cerememory-core",
@@ -1402,7 +1402,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2458,7 +2458,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2942,7 +2942,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3316,7 +3316,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3375,7 +3375,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3910,7 +3910,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4030,9 +4030,9 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tokio"
-version = "1.52.2"
+version = "1.52.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "110a78583f19d5cdb2c5ccf321d1290344e71313c6c37d43520d386027d18386"
+checksum = "8fc7f01b389ac15039e4dc9531aa973a135d7a4135281b12d7c1bc79fd57fffe"
 dependencies = [
  "bytes",
  "libc",
@@ -4665,7 +4665,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
